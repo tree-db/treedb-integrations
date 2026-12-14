@@ -13,7 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethdb"
 	"github.com/ethereum/go-ethereum/ethdb/dbtest"
 	treedb "treedb.dev"
-	treebatch "treedb.dev/batch"
+	treebatch "treedb.dev/engine/batch"
 )
 
 func openTestDB(t testing.TB) *Database {

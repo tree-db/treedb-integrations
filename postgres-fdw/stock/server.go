@@ -7,7 +7,7 @@ import (
 	"fmt"
 	td "treedb.dev"
 	"treedb.dev/collections"
-	"treedb.dev/nativewire"
+	"treedb.dev/protocol/nativewire"
 	"github.com/tree-db/treedb-integrations/postgres-fdw/internal/documentserviceowner"
 	"io"
 	"net"

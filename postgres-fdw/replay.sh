@@ -11,7 +11,7 @@ bash build.sh "$PG_PRIVATE_PREFIX" "$BUILD_DIR"
 
 mkdir -p measurements
 RUN=$(mktemp -d measurements/sql-XXXXXXXX)
-EXTRA_ARGS=()
+EXTRA_ARGS=(--owner-max-connections "${OWNER_MAX_CONNECTIONS:-32}")
 if [[ -f "$BUILD_DIR/engine.sha" ]]; then
   EXTRA_ARGS+=(--engine-sha "$(<"$BUILD_DIR/engine.sha")")
 fi

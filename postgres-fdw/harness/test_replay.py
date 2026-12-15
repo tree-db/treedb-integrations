@@ -11,12 +11,28 @@ from unittest.mock import patch
 
 from pg_support import Cluster, I64, PGError
 from run import (
-    UPDATE_OIDS, collect_write_evidence, execute_update, mixed_cell, plan_updates, qplan,
+    Owner, UPDATE_OIDS, collect_write_evidence, execute_update, mixed_cell, plan_updates, qplan,
     verify_write_evidence,
 )
 
 
 class ReplayTests(unittest.TestCase):
+    def test_owner_connection_limit_is_forwarded_and_bounded(self):
+        with tempfile.TemporaryDirectory() as temp, patch("run.subprocess.Popen") as popen, \
+                patch("run.select.select", return_value=([1], [], [])):
+            popen.return_value.stdout.readline.return_value = b"127.0.0.1:12345\n"
+            for options, want in (({}, "32"), ({"max_connections": 140}, "140")):
+                with self.subTest(options=options), patch.dict(os.environ):
+                    owner = Owner(temp, "tcp", temp, "owner", **options)
+                    with owner.logs:
+                        owner.start()
+                    argv = popen.call_args.args[0]
+                    self.assertEqual(argv[argv.index("-max-connections") + 1], want)
+
+        for invalid in (True, 0, 257, "140"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "max_connections"):
+                Owner(None, "tcp", None, "owner", max_connections=invalid)
+
     def test_mixed_cell_reports_custom_client_and_operation_counts(self):
         lanes = [(0, 1, [1000, 4000], 0, 0)] + [(0, 1, [2000] * 4, 0, 0)] * 7
         with patch("run.run_lanes", return_value=lanes) as run_lanes, \

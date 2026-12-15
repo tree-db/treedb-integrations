@@ -115,9 +115,12 @@ class PGWireCluster:
 
 
 class Owner:
-    def __init__(self, area, network, output, owner_bin):
+    def __init__(self, area, network, output, owner_bin, *, max_connections=32):
+        if type(max_connections) is not int or not 1 <= max_connections <= 256:
+            raise ValueError("owner max_connections must be an integer between 1 and 256")
         self.area = Path(area)
         self.network = network
+        self.max_connections = max_connections
         self.output = output
         self.owner_bin = str(owner_bin)
         self.addr = str(self.area / "socket") if network == "unix" else "127.0.0.1:0"
@@ -142,6 +145,8 @@ class Owner:
                 self.addr,
                 "-dir",
                 str(self.area / "db"),
+                "-max-connections",
+                str(self.max_connections),
                 "-drop-ack-file",
                 str(self.area / "drop-ack"),
             ],
@@ -1347,6 +1352,7 @@ if __name__ == "__main__":
     pa.add_argument("--output", required=True)
     pa.add_argument("--pg-prefix", default=str(base / "pg"))
     pa.add_argument("--owner-bin", default=str(base / "owner"))
+    pa.add_argument("--owner-max-connections", type=int, default=32)
     pa.add_argument("--include-pgwire", action="store_true")
     pa.add_argument("--pgwire-bin", default=None)
     pa.add_argument("--pgwire-durability", choices=["command-wal-durable", "durable", "relaxed", "fast"], default="command-wal-durable")
@@ -1361,6 +1367,8 @@ if __name__ == "__main__":
         pa.error("--rows must be >= 301 and --iterations/--reps must be positive")
     if a.payload_bytes < 9:
         pa.error("--payload-bytes must be >= 9 (8-byte row-ID prefix + >=1 mutable suffix byte)")
+    if not 1 <= a.owner_max_connections <= 256:
+        pa.error("--owner-max-connections must be between 1 and 256")
 
     pgwire_bin = a.pgwire_bin or (str(base / "treedb-pgwire") if a.include_pgwire else None)
 
@@ -1392,7 +1400,7 @@ if __name__ == "__main__":
     if pgwire_bin:
         arms.append("pgwire_t")
     with tempfile.TemporaryDirectory(dir=out, prefix="owner-") as td:
-        own = Owner(td, a.network, out, a.owner_bin)
+        own = Owner(td, a.network, out, a.owner_bin, max_connections=a.owner_max_connections)
         pgwire_srv = None
         pgwire_cluster = None
         try:
@@ -1431,7 +1439,8 @@ if __name__ == "__main__":
                     durability["native_t"] = {"profile": "command-wal-durable", "label": "TreeDB Embedded SQL"}
                 emit(op="run_metadata", engine_sha=a.engine_sha, binaries=binaries, versions=versions,
                      durability=durability, rows=a.rows, payload_bytes=a.payload_bytes,
-                     iterations=a.iterations, reps=a.reps, network=a.network)
+                     iterations=a.iterations, reps=a.reps, network=a.network,
+                     owner_max_connections=a.owner_max_connections)
                 correctness(cluster, own, check_v2=not a.baseline_compat)
                 probe(cluster, a.network)
                 for t in ("heap_t", "ipc_t"):

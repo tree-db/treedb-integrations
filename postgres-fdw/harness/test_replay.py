@@ -1,12 +1,15 @@
 import io
 import os
+import shlex
 import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from pg_support import I64, PGError
+from pg_support import Cluster, I64, PGError
 from run import (
     UPDATE_OIDS, collect_write_evidence, execute_update, plan_updates, qplan,
     verify_write_evidence,
@@ -14,6 +17,30 @@ from run import (
 
 
 class ReplayTests(unittest.TestCase):
+    def test_private_cluster_connection_limit(self):
+        with tempfile.TemporaryDirectory() as temp, patch("pg_support.LibPQ"), \
+                patch("pg_support.os.geteuid", return_value=1000), \
+                patch.object(Cluster, "pg") as pg, \
+                patch.object(Cluster, "connection") as connection:
+            args = SimpleNamespace(pg_bindir=temp, pg_sharedir=None, work_dir=temp, output=Path(temp))
+            for limit in (None, 140):
+                with self.subTest(limit=limit):
+                    if limit is not None:
+                        args.max_connections = limit
+                    cluster = Cluster(args, "test")
+                    connection.return_value.__enter__.return_value.scalar.side_effect = (
+                        lambda setting: os.fsencode(cluster.data) if setting == "SHOW data_directory" else b"on"
+                    )
+                    with cluster:
+                        command = pg.call_args.args
+                        options = shlex.split(command[command.index("-o") + 1])
+                        settings = [option for option in options if option.startswith("max_connections=")]
+                        self.assertEqual(settings, [] if limit is None else ["max_connections=140"])
+
+        for invalid in (True, 3, "140", 140.5):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "max_connections"):
+                Cluster(SimpleNamespace(max_connections=invalid), "test")
+
     def test_matched_update_plan(self):
         for table in ("heap_t", "ipc_t", "pgwire_t"):
             self.assertEqual(qplan(table, "update"), (f"update {table} set payload=$2 where id=$1", 2))

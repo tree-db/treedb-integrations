@@ -155,6 +155,11 @@ class Cluster:
     def __init__(self, args, label):
         self.args = args
         self.label = label
+        self.max_connections = getattr(args, "max_connections", None)
+        if self.max_connections is not None and (
+            type(self.max_connections) is not int or self.max_connections < 4
+        ):
+            raise ValueError("max_connections must be an integer of at least 4")
         if os.geteuid() == 0:
             raise RuntimeError("initdb must run as an unprivileged user")
         pgconfig = shutil.which("pg_config")
@@ -235,6 +240,8 @@ class Cluster:
                 "-c",
                 "timezone=UTC",
             ]
+            if self.max_connections is not None:
+                cfg.extend(["-c", f"max_connections={self.max_connections}"])
             self.pg(
                 "pg_ctl",
                 "-D",

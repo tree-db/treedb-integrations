@@ -1138,7 +1138,8 @@ def mixed_cell(cluster, table, rows, n, rep, payload_bytes=128, write_state=None
     rec = dict(
         op="mixed_rw", table=table, clients=clients, payload_bytes=payload_bytes, rep=rep,
         read_qps=round(len(r_ns) / wall), write_qps=round(len(w_ns) / wall),
-        read_p50_us=quant(r_ns, 0.5), write_p50_us=quant(w_ns, 0.5),
+        read_p50_us=quant(r_ns, 0.5), read_p95_us=quant(r_ns, 0.95), read_p99_us=quant(r_ns, 0.99),
+        write_p50_us=quant(w_ns, 0.5), write_p95_us=quant(w_ns, 0.95), write_p99_us=quant(w_ns, 0.99),
         retries=ret[0][3], warmup_retries=ret[0][4],
         update_digest=digest, verified_updates=len(expected),
     )

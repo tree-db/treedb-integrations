@@ -1,23 +1,32 @@
-# TreeDB shared-owner PostgreSQL FDW (`examples/postgres_fdw`)
+# TreeDB shared-owner PostgreSQL FDW
 
-Start with **REPORT.md** and **results/composite.jsonl** (SQL matrix) / **results/stock.jsonl** (stock native document GetMany control). Source and data only; no host binaries, database, or credentials. The shared-owner FDW installs into a disposable PostgreSQL 17 prefix as the `treedb_ipc` extension (`treedb_ipc.so`, `treedb_ipc--0.1.sql`, `treedb_ipc.control`). No external service is required at runtime.
+The shared-owner FDW installs the `treedb_ipc` extension into a disposable PostgreSQL 17 prefix. The replay starts a private PostgreSQL cluster and a TreeDB owner. See [REPORT.md](REPORT.md) for the historical study and [results/](results) for its raw captures. Replay outputs go under `postgres-fdw/measurements/`.
 
-**Reproduce:** Linux, non-root process, Go 1.26+, C compiler, `libpq`, Python 3.9+, and **your own private, writable PostgreSQL 17 build or extracted Debian/PGDG prefix with all runtime dependencies**, including C server headers. Expected layout under `$PG_PRIVATE_PREFIX`: `usr/include/postgresql/17/server`, `usr/lib/postgresql/17/{bin,lib}`, and `usr/share/postgresql/17`. Never point this at a production server installation. Private PostgreSQL must discover its extension directory relative to its own executable (relocated Linux builds/prefixes do). Set `LD_LIBRARY_PATH` for the private installation if needed. Do not run as root.
+Run on Linux as a non-root user with Go 1.26+, a C compiler, `libpq`, Python 3.9+, and a private, writable PostgreSQL 17 installation. Use a relocatable build or extracted Debian/PGDG packages with matching server headers and all runtime dependencies. The prefix must be owned by the caller, with binaries in `usr/lib/postgresql/17/bin`, server headers in `usr/include/postgresql/17/server`, and the writable library and extension directories in `usr/lib/postgresql/17/lib` and `usr/share/postgresql/17/extension`. Set `LD_LIBRARY_PATH` or `LIBPQ` if your installation needs them.
 
-From `examples/postgres_fdw/` (this directory), all Go modules resolve directly against this repository (`../../..`), with zero external checkout required. Run:
+From the integration repository root, run the four-way comparison of PostgreSQL heap, PostgreSQL + TreeDB FDW, TreeDB `pgwire`, and TreeDB Embedded SQL:
 
-    NETWORK=unix PG_PRIVATE_PREFIX=/absolute/path/to/scratch-pg17 bash replay.sh
+```sh
+ENGINE_DIR=/absolute/path/to/clean/treedb \
+PG_PRIVATE_PREFIX=/absolute/path/to/private/pg17 \
+FOUR_WAY=1 NETWORK=tcp ROWS=64000 ITERATIONS=1000 REPS=3 \
+PGWIRE_DURABILITY=command-wal-durable bash postgres-fdw/replay.sh
+```
 
-To run the full **4-way SQL benchmark** (PostgreSQL 17 Heap vs PG 17 + TreeDB FDW vs TreeDB `pgwire` vs TreeDB Native Go `database/sql`, documented in `REPORT.md` with captured data in `results/four_way_sql.jsonl`):
+For a smoke run, use `ROWS=4000 ITERATIONS=40 REPS=1`. Replay accepts at least 301 rows and positive iteration and repetition counts. Use the parallelism assigned by the compute lease. `GOMAXPROCS` defaults to 4. `NETWORK=unix` is the default for the FDW owner and requires a short scratch path. SQL clients and the stock control connect over loopback TCP. Each run needs an isolated private PG prefix and scratch directories.
 
-    FOUR_WAY=1 NETWORK=tcp ROWS=64000 ITERATIONS=500 REPS=3 PG_PRIVATE_PREFIX=/absolute/path/to/scratch-pg17 bash replay.sh
+Replay uses a temporary Go workspace with a snapshot of the engine commit and checks the clean engine Git SHA stamped into the owner, pgwire, and embedded binaries before startup. Outside checkout-pinned replay, the integration module resolves its tagged `treedb.dev` dependency. To replay only PostgreSQL heap and FDW using that dependency:
 
-Use `NETWORK=tcp` for the loopback TCP owner transport; `NETWORK=unix` is the default. For Unix socket paths, use a short scratch directory path. Client-to-PostgreSQL always uses loopback TCP, and the standalone stock document probe uses loopback TCP in both modes. For a fast smoke run, set `ROWS=4000 ITERATIONS=40 REPS=1`. `GOMAXPROCS` defaults to 4. The harness requires isolated scratch resources and runs real process-kill and cancellation tests against **only its own child processes**, removing private local data on normal exit. No public bind is opened; a fresh 256-bit private token is generated per run and checked prior to service.
+```sh
+NETWORK=unix PG_PRIVATE_PREFIX=/absolute/path/to/private/pg17 bash postgres-fdw/replay.sh
+```
 
-- `src/`: persistent TreeDB owner using the native frame codec and `TreeDB.ConditionalTxn` (including `SetIfAbsent` on insert).
-- `ext/`: pure C PostgreSQL FDW extension (`treedb_ipc`) and IPC client; no Go shared runtime embedded in PostgreSQL backends.
-- `stock/`: independent stock TDB1 `GetMany` client plus a minimal fixture around the stock production collection handler.
-- `harness/`: standalone PostgreSQL CRUD, throughput, socket echo, and crash/recovery harness (`run.py` + `pg_support.py`), including no-storage controls (`sql_echo` and `ipc_echo`).
-- `results/final.jsonl` and `results/composite.jsonl`: captured historical 128k SQL matrices and raw external ack oracles from the study documented in `REPORT.md`.
+In update and mixed cells, each writer binds a `BIGINT` key and `BYTEA` payload and changes the final payload byte. The replay verifies the exact last committed payload for every touched key after timing, checks rollback, and compares the write-input digests across arms. It records PostgreSQL's runtime durability settings and the TreeDB durability profiles, versions, source stamps, and separate warmup and timed retry counts. Use `command-wal-durable` for the durable comparison. Any supplied pgwire profile is recorded in the output.
 
-This example is standalone (`examples/postgres_fdw/src` and `examples/postgres_fdw/stock` have their own `go.mod` files with `replace github.com/snissn/gomap => ../../..`) and is not built by the root Go module.
+An invalid prefix or engine checkout fails before installing the extension. Setup errors, write verification errors, retry exhaustion, and cleanup failures return a nonzero status. Treat any JSONL from a failed run as partial. Replay removes its temporary builds and databases and stops its children on normal exit or handled failure. The extension files and captured logs remain in the private prefix and measurements directory, respectively. The crash and cancellation checks target only the run's own processes.
+
+- `src/` implements the shared TreeDB owner and native frame handling.
+- `ext/` contains the PostgreSQL C extension and IPC client.
+- `stock/` contains the standalone document GetMany control.
+- `harness/` contains the PostgreSQL CRUD, throughput, serialization, and crash checks.
+- `native_sql_bench/` runs TreeDB Embedded SQL through Go `database/sql`. Existing JSON consumers can continue using the `treedb_native_sql` engine identifier and `native_t` table identifier.

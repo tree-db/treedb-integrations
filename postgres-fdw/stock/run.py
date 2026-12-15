@@ -1,11 +1,12 @@
 import os, subprocess, secrets,sys,tempfile
 from pathlib import Path
 here=Path(__file__).resolve().parents[1];env=dict(os.environ,FDWIPC_SECRET=secrets.token_hex(32))
+bin_dir = Path(os.environ.get('FDW_BUILD_DIR', here))
 with tempfile.TemporaryDirectory(prefix='stock-native-',dir=here) as tmp:
- p=subprocess.Popen([here/'stock-server',tmp],env=env,stdout=subprocess.PIPE,stderr=sys.stderr)
+ p=subprocess.Popen([bin_dir/'stock-server',tmp],env=env,stdout=subprocess.PIPE,stderr=sys.stderr)
  try:
   address=p.stdout.readline().strip().decode();assert address.startswith('127.0.0.1:'),address
-  subprocess.run([here/'stock-probe',address.split(':')[1]],env=env,check=True,timeout=60)
+  subprocess.run([bin_dir/'stock-probe',address.split(':')[1]],env=env,check=True,timeout=60)
   assert p.wait(timeout=10)==0
  finally:
   if p.poll() is None:p.terminate();p.wait()

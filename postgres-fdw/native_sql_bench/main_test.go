@@ -99,3 +99,25 @@ func TestNativeSQLBenchSmoke(t *testing.T) {
 		}
 	}
 }
+
+func TestUpdatePlanMatchesReplay(t *testing.T) {
+	state := make(map[int64]byte)
+	cases := []struct {
+		clients, n, rep int
+		mixed           bool
+		count           int
+		digest          string
+	}{
+		{1, 10, 0, false, 11, "b765b3cf6d94102b1ead9696281976279a2fe34b0de7c82cf951e77abf392ea1"},
+		{4, 10, 0, false, 30, "a3a72c2910f795278e198177f291ac8d18aa01ecff4b1fae4a77de516c872e6c"},
+		{4, 20, 0, true, 9, "c17c14fb2689f1251ccfda000f805b658bd9f5478bb3f8c7224b7f0815e3f026"},
+		{1, 10, 1, false, 7, "887d41eea901278ce4a4c2fcf75acf1daf5121049343471732a76cdffc815781"},
+	}
+	for _, test := range cases {
+		plan := planUpdates(config{rows: 301, payloadBytes: 9}, state, test.clients, test.n, test.rep, test.mixed)
+		if plan.digest != test.digest || len(plan.expected) != test.count {
+			t.Fatalf("clients=%d mixed=%t rep=%d: got (%s, %d), want (%s, %d)",
+				test.clients, test.mixed, test.rep, plan.digest, len(plan.expected), test.digest, test.count)
+		}
+	}
+}

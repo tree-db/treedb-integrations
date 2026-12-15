@@ -20,7 +20,9 @@ PG_COMMAND_OK, PG_TUPLES_OK, PG_COPY_IN = 1, 2, 4
 
 
 class PGError(RuntimeError):
-    pass
+    def __init__(self, message, sqlstate=None):
+        super().__init__(message)
+        self.sqlstate = sqlstate
 
 
 class LibPQ:
@@ -338,6 +340,7 @@ class Binary:
                 [ptr, cs, ii, C.POINTER(cs), C.POINTER(ii), C.POINTER(ii), ii],
             ),
             "PQgetlength": (ii, [ptr, ii, ii]),
+            "PQresultErrorField": (cs, [ptr, ii]),
             "PQputCopyData": (ii, [ptr, cs, ii]),
             "PQputCopyEnd": (ii, [ptr, cs]),
             "PQexec": (ptr, [ptr, cs]),
@@ -354,7 +357,11 @@ class Binary:
         if not result:
             raise PGError(self.pq.PQerrorMessage(self.conn.raw).decode(errors="replace"))
         if self.pq.PQresultStatus(result) != wanted:
-            raise PGError(self.pq.PQresultErrorMessage(result).decode(errors="replace"))
+            code = self.pq.PQresultErrorField(result, ord("C"))  # PG_DIAG_SQLSTATE
+            raise PGError(
+                self.pq.PQresultErrorMessage(result).decode(errors="replace"),
+                code.decode() if code else None,
+            )
 
     def timed_execute(self, name, args):
         name = name.encode()

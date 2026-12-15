@@ -7,3 +7,6 @@
 /stock-native-*/
 /treedb-pg-*/
 **/__pycache__/
+/treedb-pgwire
+/native-sql-bench
+/engine.sha

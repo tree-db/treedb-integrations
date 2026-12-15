@@ -1080,9 +1080,10 @@ def cell(cluster, table, op, clients, rows, n, rep, payload_bytes=128, write_sta
     return rec
 
 
-def mixed_cell(cluster, table, rows, n, rep, payload_bytes=128, write_state=None):
-    """One update writer + three 128-row range readers."""
-    clients = 4
+def mixed_cell(cluster, table, rows, n, rep, payload_bytes=128, write_state=None, *, clients=4):
+    """Run one update writer with the remaining clients reading 128-row ranges."""
+    if clients < 2:
+        raise ValueError("mixed cells require at least two clients")
     plans, expected, digest = plan_updates(write_state, rows, n, rep, clients, payload_bytes, mixed=True)
 
     def lane(i, rd, wr):
@@ -1136,7 +1137,7 @@ def mixed_cell(cluster, table, rows, n, rep, payload_bytes=128, write_state=None
     r_ns = [v for _, _, times, _, _ in ret[1:] for v in times]
     wall = max(x[1] for x in ret) - min(x[0] for x in ret)
     rec = dict(
-        op="mixed_rw", table=table, clients=clients, payload_bytes=payload_bytes, rep=rep,
+        op="mixed_rw", table=table, clients=clients, payload_bytes=payload_bytes, rep=rep, n=len(w_ns) + len(r_ns),
         read_qps=round(len(r_ns) / wall), write_qps=round(len(w_ns) / wall),
         read_p50_us=quant(r_ns, 0.5), read_p95_us=quant(r_ns, 0.95), read_p99_us=quant(r_ns, 0.99),
         write_p50_us=quant(w_ns, 0.5), write_p95_us=quant(w_ns, 0.95), write_p99_us=quant(w_ns, 0.99),

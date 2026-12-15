@@ -11,12 +11,23 @@ from unittest.mock import patch
 
 from pg_support import Cluster, I64, PGError
 from run import (
-    UPDATE_OIDS, collect_write_evidence, execute_update, plan_updates, qplan,
+    UPDATE_OIDS, collect_write_evidence, execute_update, mixed_cell, plan_updates, qplan,
     verify_write_evidence,
 )
 
 
 class ReplayTests(unittest.TestCase):
+    def test_mixed_cell_reports_custom_client_and_operation_counts(self):
+        lanes = [(0, 1, [1000, 4000], 0, 0)] + [(0, 1, [2000] * 4, 0, 0)] * 7
+        with patch("run.run_lanes", return_value=lanes) as run_lanes, \
+                patch("run.verify_updates"), redirect_stdout(io.StringIO()):
+            cell = mixed_cell(None, "heap_t", 301, 4, 0, write_state={}, clients=8)
+        self.assertEqual(run_lanes.call_args.args[1], 8)
+        self.assertEqual((cell["clients"], cell["n"]), (8, 30))
+        self.assertEqual((cell["read_p95_us"], cell["write_p99_us"]), (2.0, 4.0))
+        with self.assertRaisesRegex(ValueError, "at least two clients"):
+            mixed_cell(None, "heap_t", 301, 4, 0, write_state={}, clients=1)
+
     def test_private_cluster_connection_limit(self):
         with tempfile.TemporaryDirectory() as temp, patch("pg_support.LibPQ"), \
                 patch("pg_support.os.geteuid", return_value=1000), \

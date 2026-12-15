@@ -128,7 +128,8 @@ class Owner:
     def start(self):
         # Only remove a leftover Unix socket inside this run's private directory after
         # our own previously launched child is proven dead (SIGKILL leaves its path).
-        if self.network == "unix" and self.proc is not None and self.proc.poll() is not None:
+        restarting = self.proc is not None and self.proc.poll() is not None
+        if self.network == "unix" and restarting:
             stale = self.area / "socket"
             if stale.is_socket() and self.addr == str(stale):
                 stale.unlink()
@@ -147,8 +148,10 @@ class Owner:
             stdout=subprocess.PIPE,
             stderr=self.logs,
         )
-        if not select.select([self.proc.stdout], [], [], 30)[0]:
-            raise RuntimeError(f"server startup timed out; see logs in {self.output}")
+        # Reopening after an attributed crash must replay the populated store's WAL.
+        timeout = 180 if restarting else 30
+        if not select.select([self.proc.stdout], [], [], timeout)[0]:
+            raise RuntimeError(f"owner startup timed out after {timeout}s; see logs in {self.output}")
         self.addr = self.proc.stdout.readline().decode().strip()
         assert self.addr, (self.proc.poll(), "owner startup", self.output)
         os.environ["FDWIPC_ADDR"] = self.addr if self.network == "unix" else self.addr.split(":")[1]

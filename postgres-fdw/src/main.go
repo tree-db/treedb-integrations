@@ -21,8 +21,8 @@ import (
 	"syscall"
 	"time"
 
-	td "treedb.dev"
 	nw "github.com/tree-db/treedb-integrations/postgres-fdw/internal/nativewire"
+	td "treedb.dev"
 )
 
 const (

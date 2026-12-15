@@ -85,7 +85,9 @@ if [[ -n "$engine" ]]; then
     fail "ENGINE_DIR changed during build"
   printf '%s\n' "$engine_sha" > "$workspace/engine.sha"
 fi
-"${CC:-cc}" -O2 -Wall -Wextra -fPIC -shared -Wl,-Bsymbolic -isystem "$prefix/$includedir" -Iext -o "$workspace/treedb_ipc.so" ext/{extension,scan,agg,modify,client,collection}.c -lm
+"${CC:-cc}" -O2 -Wall -Wextra -fPIC -shared -Wl,-Bsymbolic \
+  -isystem "$prefix/$includedir" -isystem "$prefix/usr/include" -Iext \
+  -o "$workspace/treedb_ipc.so" ext/{extension,scan,agg,modify,client,collection}.c -lm
 "${CC:-cc}" -O2 -Wall -o "$workspace/stock-probe" stock/client/probe.c
 install -m 755 "$workspace/treedb_ipc.so" "$prefix/$libdir/treedb_ipc.so"
 install -m 644 ext/{treedb_ipc--0.1.sql,treedb_ipc.control} "$prefix/$sharedir/extension/"

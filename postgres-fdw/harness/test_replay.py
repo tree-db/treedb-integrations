@@ -1,12 +1,13 @@
 import io
 import os
+import runpy
 import shlex
 import subprocess
 import sys
 import tempfile
 import textwrap
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from errno import EBADF
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +21,28 @@ from run import (
 
 
 class ReplayTests(unittest.TestCase):
+    def test_pinned_embedded_replay_does_not_require_pgwire(self):
+        script = Path(__file__).with_name("run.py")
+        sha = "a" * 40
+        with tempfile.TemporaryDirectory() as temp:
+            args = [str(script), "--output", temp, "--owner-bin", "owner", "--native-sql-bin", "embedded"]
+            with patch.object(sys, "argv", args), redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as error:
+                    runpy.run_path(str(script), run_name="__main__")
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("--engine-sha", stderr.getvalue())
+
+            build_ids = [f"treedb-engine-{sha}/{name}" for name in ("owner", "native-sql-bench")]
+            with patch.object(sys, "argv", args + ["--engine-sha", sha]), \
+                    patch("subprocess.check_output", side_effect=build_ids) as build_id, \
+                    patch("shutil.which", return_value=None), patch("signal.signal"), patch.dict(os.environ), \
+                    patch("subprocess.Popen", side_effect=RuntimeError("stop at owner startup")):
+                with self.assertRaisesRegex(RuntimeError, "stop at owner startup"):
+                    runpy.run_path(str(script), run_name="__main__")
+                self.assertEqual([call.args[0] for call in build_id.call_args_list], [
+                    ["go", "tool", "buildid", "owner"], ["go", "tool", "buildid", "embedded"],
+                ])
+
     def test_owner_connection_limit_is_forwarded_and_bounded(self):
         with tempfile.TemporaryDirectory() as temp, patch("run.subprocess.Popen") as popen, \
                 patch("run.read_child_address", return_value="127.0.0.1:12345"):

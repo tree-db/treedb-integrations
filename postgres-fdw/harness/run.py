@@ -1411,8 +1411,8 @@ if __name__ == "__main__":
 
     pgwire_bin = a.pgwire_bin or (str(base / "treedb-pgwire") if a.include_pgwire else None)
 
-    if a.native_sql_bin and (not pgwire_bin or not a.engine_sha):
-        pa.error("--native-sql-bin requires both pgwire and --engine-sha")
+    if a.native_sql_bin and not a.engine_sha:
+        pa.error("--native-sql-bin requires --engine-sha")
     if a.engine_sha and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", a.engine_sha):
         pa.error("--engine-sha must be the full clean engine Git SHA")
     bins = {"owner": a.owner_bin}

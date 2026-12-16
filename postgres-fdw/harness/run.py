@@ -16,7 +16,8 @@ import tempfile
 import time
 from collections import defaultdict
 import traceback
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from errno import EBADF
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -87,10 +88,7 @@ class PGWireServer:
             stdout=subprocess.PIPE,
             stderr=self.logs,
         )
-        if not select.select([self.proc.stdout], [], [], 30)[0]:
-            raise RuntimeError(f"server startup timed out; see logs in {self.output}")
-        self.addr = self.proc.stdout.readline().decode().strip()
-        assert self.addr, (self.proc.poll(), "pgwire startup", self.output)
+        self.addr = read_child_address(self.proc, 30, "pgwire", self.output)
         self.port = int(self.addr.rsplit(":", 1)[1])
 
     def stop(self, kill=False):
@@ -155,14 +153,32 @@ class Owner:
         )
         # Reopening after an attributed crash must replay the populated store's WAL.
         timeout = 180 if restarting else 30
-        if not select.select([self.proc.stdout], [], [], timeout)[0]:
-            raise RuntimeError(f"owner startup timed out after {timeout}s; see logs in {self.output}")
-        self.addr = self.proc.stdout.readline().decode().strip()
-        assert self.addr, (self.proc.poll(), "owner startup", self.output)
+        self.addr = read_child_address(self.proc, timeout, "owner", self.output)
         os.environ["FDWIPC_ADDR"] = self.addr if self.network == "unix" else self.addr.split(":")[1]
 
     def stop(self, kill=False):
         stop_child(self.proc, kill)
+
+
+def read_child_address(proc, timeout, label, output):
+    deadline = time.monotonic() + timeout
+    fd = proc.stdout.fileno()
+    line = bytearray()
+    limit = 4096
+    while len(line) < limit:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+            raise RuntimeError(f"{label} startup timed out after {timeout}s; see logs in {output}")
+        chunk = os.read(fd, limit - len(line))
+        if not chunk:
+            break
+        address, newline, _ = chunk.partition(b"\n")
+        line.extend(address)
+        if newline:
+            if line.strip():
+                return line.decode().strip()
+            break
+    raise RuntimeError(f"{label} did not report a valid startup address; see logs in {output}")
 
 
 def stop_child(proc, kill):
@@ -943,65 +959,92 @@ def verify_update_rollback(cluster, table, payload_bytes):
     emit(check="update rollback", table=table, ok=True)
 
 
+@contextmanager
+def defer_worker_signals():
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        yield previous
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
 def run_lanes(lane, clients):
     if clients == 1:
         return [lane(0)]
     pipes = []
     try:
         for i in range(clients):
-            startR, startW = os.pipe()
-            resultR, resultW = os.pipe()
-            pid = os.fork()
-            if pid == 0:
-                try:
-                    os.close(startW)
-                    os.close(resultR)
-                    for _, sw, rr in pipes:
-                        os.close(sw)
-                        os.close(rr)
-                    value = lane(i, startR, resultW)
-                    with os.fdopen(resultW, "wb", 0) as handle:
-                        handle.write(json.dumps(value).encode())
-                    os._exit(0)
-                except BaseException:
+            with defer_worker_signals() as original_mask, ExitStack() as pending:
+                startR, startW = os.pipe()
+                pending.callback(os.close, startR)
+                pending.callback(os.close, startW)
+                resultR, resultW = os.pipe()
+                pending.callback(os.close, resultR)
+                pending.callback(os.close, resultW)
+                pid = os.fork()
+                if pid == 0:
                     try:
-                        os.write(resultW, traceback.format_exc().encode())
-                    finally:
-                        os._exit(1)
-            os.close(startR)
-            os.close(resultW)
-            pipes.append((pid, startW, resultR))
+                        signal.pthread_sigmask(signal.SIG_SETMASK, original_mask)
+                        os.close(startW)
+                        os.close(resultR)
+                        for _, sw, rr in pipes:
+                            os.close(sw)
+                            os.close(rr)
+                        value = lane(i, startR, resultW)
+                        with os.fdopen(resultW, "wb", 0) as handle:
+                            handle.write(json.dumps(value).encode())
+                        os._exit(0)
+                    except BaseException:
+                        try:
+                            os.write(resultW, traceback.format_exc().encode())
+                        finally:
+                            os._exit(1)
+                pending.pop_all()
+                pipes.append((pid, startW, resultR))
+                os.close(startR)
+                os.close(resultW)
         for pid, _, rr in pipes:
             if os.read(rr, 1) != b"R":
                 detail = os.read(rr, 65536).decode(errors="replace")
                 raise RuntimeError(f"worker {pid} failed before ready: {detail}")
-        for pid, sw, rr in pipes.copy():
+        for i, (pid, sw, rr) in enumerate(pipes):
             os.write(sw, b"G")
-            os.close(sw)
-            pipes[pipes.index((pid, sw, rr))] = pid, None, rr
+            with defer_worker_signals():
+                os.close(sw)
+                pipes[i] = pid, None, rr
         results = []
         while pipes:
             pid, _, rr = pipes[0]
-            with os.fdopen(rr, "rb", 0) as handle:
-                pipes[0] = pid, None, None
+            with os.fdopen(rr, "rb", 0, closefd=False) as handle:
                 payload = handle.read()
-            _, status = os.waitpid(pid, 0)
-            pipes.pop(0)
+            with defer_worker_signals():
+                os.close(rr)
+                pipes[0] = pid, None, None
+                _, status = os.waitpid(pid, 0)
+                pipes.pop(0)
             if status != 0:
                 raise RuntimeError(f"worker {pid} exited with status {status}: {payload.decode(errors='replace')}")
             results.append(json.loads(payload))
         return results
     finally:
-        for pid, sw, rr in pipes:
-            for fd in (sw, rr):
-                if fd is not None:
-                    os.close(fd)
-            if os.waitpid(pid, os.WNOHANG)[0] == 0:
+        with defer_worker_signals():
+            for pid, sw, rr in pipes:
+                for fd in (sw, rr):
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError as err:
+                            if err.errno != EBADF:
+                                raise
                 try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
+                    if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        os.waitpid(pid, 0)
+                except ChildProcessError:
                     pass
-                os.waitpid(pid, 0)
 
 
 def cell(cluster, table, op, clients, rows, n, rep, payload_bytes=128, write_state=None):
@@ -1367,8 +1410,8 @@ if __name__ == "__main__":
         pa.error("--rows must be >= 301 and --iterations/--reps must be positive")
     if a.payload_bytes < 9:
         pa.error("--payload-bytes must be >= 9 (8-byte row-ID prefix + >=1 mutable suffix byte)")
-    if not 1 <= a.owner_max_connections <= 256:
-        pa.error("--owner-max-connections must be between 1 and 256")
+    if not 4 <= a.owner_max_connections <= 256:
+        pa.error("--owner-max-connections must be between 4 and 256")
 
     pgwire_bin = a.pgwire_bin or (str(base / "treedb-pgwire") if a.include_pgwire else None)
 

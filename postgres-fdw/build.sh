@@ -40,7 +40,14 @@ sharedir=usr/share/postgresql/17
 for rel in "$bindir/postgres" "$bindir/pg_ctl" "$bindir/initdb" "$includedir/postgres.h" "$libdir" "$sharedir/extension"; do
   check_inside_prefix "$rel"
 done
-[[ -w "$prefix/$libdir" && -w "$prefix/$sharedir/extension" ]] ||
+for bin in postgres pg_ctl initdb; do
+  [[ -f "$prefix/$bindir/$bin" && -x "$prefix/$bindir/$bin" ]] ||
+    fail "private PostgreSQL binary must be an executable regular file: $bin"
+done
+[[ -f "$prefix/$includedir/postgres.h" && -r "$prefix/$includedir/postgres.h" ]] ||
+  fail "private PostgreSQL postgres.h must be a readable regular file"
+[[ -d "$prefix/$libdir" && -w "$prefix/$libdir" &&
+   -d "$prefix/$sharedir/extension" && -w "$prefix/$sharedir/extension" ]] ||
   fail "private PostgreSQL lib and extension directories must be writable"
 for target in "$libdir/treedb_ipc.so" "$sharedir/extension/treedb_ipc--0.1.sql" "$sharedir/extension/treedb_ipc.control"; do
   [[ ! -L "$prefix/$target" && ( ! -e "$prefix/$target" || -f "$prefix/$target" ) ]] ||

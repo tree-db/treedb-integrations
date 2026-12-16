@@ -5,13 +5,19 @@ cd "$(dirname "$0")"
 export GOMAXPROCS
 
 : "${PG_PRIVATE_PREFIX:?provide an absolute path to a private PostgreSQL 17 prefix}"
+owner_max_connections=${OWNER_MAX_CONNECTIONS:-32}
+if ! [[ "$owner_max_connections" =~ ^[0-9]{1,3}$ ]] ||
+   ! (( 10#$owner_max_connections >= 4 && 10#$owner_max_connections <= 256 )); then
+  echo "replay.sh: OWNER_MAX_CONNECTIONS must be an integer between 4 and 256" >&2
+  exit 2
+fi
 BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/fdw-replay.XXXXXXXX")
 trap 'rm -rf -- "$BUILD_DIR"' EXIT
 bash build.sh "$PG_PRIVATE_PREFIX" "$BUILD_DIR"
 
 mkdir -p measurements
 RUN=$(mktemp -d measurements/sql-XXXXXXXX)
-EXTRA_ARGS=(--owner-max-connections "${OWNER_MAX_CONNECTIONS:-32}")
+EXTRA_ARGS=(--owner-max-connections "$owner_max_connections")
 if [[ -f "$BUILD_DIR/engine.sha" ]]; then
   EXTRA_ARGS+=(--engine-sha "$(<"$BUILD_DIR/engine.sha")")
 fi

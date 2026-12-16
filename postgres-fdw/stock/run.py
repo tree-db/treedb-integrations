@@ -1,7 +1,7 @@
 import os, subprocess, secrets,sys,tempfile
 from pathlib import Path
 here=Path(__file__).resolve().parents[1];env=dict(os.environ,FDWIPC_SECRET=secrets.token_hex(32))
-bin_dir = Path(os.environ.get('FDW_BUILD_DIR', here))
+bin_dir = Path(os.environ.get('FDW_BUILD_DIR', here)).resolve()
 with tempfile.TemporaryDirectory(prefix='stock-native-',dir=here) as tmp:
  p=subprocess.Popen([bin_dir/'stock-server',tmp],env=env,stdout=subprocess.PIPE,stderr=sys.stderr)
  try:

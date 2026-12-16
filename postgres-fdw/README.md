@@ -15,7 +15,7 @@ PGWIRE_DURABILITY=command-wal-durable bash postgres-fdw/replay.sh
 
 For a smoke run, use `ROWS=4000 ITERATIONS=40 REPS=1`. Replay accepts at least 301 rows and positive iteration and repetition counts. Use the parallelism assigned by the compute lease. `GOMAXPROCS` defaults to 4. `NETWORK=unix` is the default for the FDW owner and requires a short scratch path. SQL clients and the stock control connect over loopback TCP. Each run needs an isolated private PG prefix and scratch directories.
 
-The owner allows 32 concurrent FDW connections by default. `OWNER_MAX_CONNECTIONS` sets the limit from 1 through 256 and is recorded in replay metadata. Custom harnesses that run 128 clients can set both `Owner(max_connections=140)` and PostgreSQL `Cluster`'s `args.max_connections=140` to leave headroom for setup and verification connections.
+The owner allows 32 concurrent FDW connections by default. The replay launcher accepts `OWNER_MAX_CONNECTIONS` from 4 through 256 for its four-client cells and records the limit in replay metadata. Standalone owners accept limits from 1 through 256. Custom harnesses that run 128 clients can set both `Owner(max_connections=140)` and PostgreSQL `Cluster`'s `args.max_connections=140` to leave headroom for setup and verification connections.
 
 Replay uses a temporary Go workspace with a snapshot of the engine commit and checks the clean engine Git SHA stamped into the owner, pgwire, and embedded binaries before startup. Outside checkout-pinned replay, the integration module resolves its tagged `treedb.dev` dependency. To replay only PostgreSQL heap and FDW using that dependency:
 

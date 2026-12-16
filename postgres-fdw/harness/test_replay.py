@@ -2,9 +2,12 @@ import io
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
 from contextlib import redirect_stdout
+from errno import EBADF
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,15 +15,14 @@ from unittest.mock import patch
 from pg_support import Cluster, I64, PGError
 from run import (
     Owner, UPDATE_OIDS, collect_write_evidence, execute_update, mixed_cell, plan_updates, qplan,
-    verify_write_evidence,
+    read_child_address, run_lanes, verify_write_evidence,
 )
 
 
 class ReplayTests(unittest.TestCase):
     def test_owner_connection_limit_is_forwarded_and_bounded(self):
         with tempfile.TemporaryDirectory() as temp, patch("run.subprocess.Popen") as popen, \
-                patch("run.select.select", return_value=([1], [], [])):
-            popen.return_value.stdout.readline.return_value = b"127.0.0.1:12345\n"
+                patch("run.read_child_address", return_value="127.0.0.1:12345"):
             for options, want in (({}, "32"), ({"max_connections": 140}, "140")):
                 with self.subTest(options=options), patch.dict(os.environ):
                     owner = Owner(temp, "tcp", temp, "owner", **options)
@@ -32,6 +34,121 @@ class ReplayTests(unittest.TestCase):
         for invalid in (True, 0, 257, "140"):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "max_connections"):
                 Owner(None, "tcp", None, "owner", max_connections=invalid)
+
+    def test_replay_requires_four_connections_before_startup(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as temp:
+            nonexistent = Path(temp) / "absent"
+            for limit in ("3", "257", "NaN"):
+                with self.subTest(limit=limit):
+                    result = subprocess.run(
+                        ["bash", str(root / "replay.sh")],
+                        env=dict(os.environ, OWNER_MAX_CONNECTIONS=limit, PG_PRIVATE_PREFIX=temp,
+                                 TMPDIR=str(nonexistent)),
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("between 4 and 256", result.stderr)
+            result = subprocess.run(
+                [sys.executable, str(root / "harness" / "run.py"), "--owner-max-connections", "3",
+                 "--output", str(nonexistent)],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("between 4 and 256", result.stderr)
+            self.assertFalse(nonexistent.exists())
+
+    def test_child_startup_requires_a_complete_address_before_deadline(self):
+        for data, close, want in (
+            (b"127.0.0.1:9012\n", False, None),
+            (b"127.0.0.1:", False, "timed out"),
+            (b"127.0.0.1:", True, "valid startup address"),
+            (b"x" * 4096, False, "valid startup address"),
+        ):
+            with self.subTest(data=data[:20], close=close):
+                reader, writer = os.pipe()
+                with os.fdopen(reader, "rb") as stdout, os.fdopen(writer, "wb", 0) as child:
+                    child.write(data)
+                    if close:
+                        child.close()
+                    proc = SimpleNamespace(stdout=stdout)
+                    if want is None:
+                        self.assertEqual(read_child_address(proc, 0.03, "owner", "/tmp"), "127.0.0.1:9012")
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, want):
+                            read_child_address(proc, 0.03, "owner", "/tmp")
+
+    def test_partial_worker_start_closes_pipes(self):
+        pipe = os.pipe
+        for fail_pipe in (True, False):
+            fds = []
+
+            def allocate():
+                if fail_pipe and fds:
+                    raise OSError("pipe unavailable")
+                pair = pipe()
+                fds.extend(pair)
+                return pair
+
+            with self.subTest(fail_pipe=fail_pipe), patch("run.os.pipe", side_effect=allocate), \
+                    patch("run.os.fork", side_effect=OSError("fork unavailable")):
+                with self.assertRaisesRegex(OSError, "pipe unavailable" if fail_pipe else "fork unavailable"):
+                    run_lanes(None, 2)
+                for fd in fds:
+                    with self.assertRaises(OSError) as err:
+                        os.fstat(fd)
+                    self.assertEqual(err.exception.errno, EBADF)
+
+    def test_signal_during_worker_start_handoff_reaps_all_children(self):
+        script = textwrap.dedent("""\
+            import os
+            import signal
+            import time
+            from run import run_lanes, terminate_run
+
+            parent = os.getpid()
+            real_pipe, real_fork, real_close = os.pipe, os.fork, os.close
+            pipes, workers = [], []
+
+            def pipe():
+                pair = real_pipe()
+                pipes.append(pair)
+                return pair
+
+            def fork():
+                pid = real_fork()
+                if pid:
+                    workers.append(pid)
+                return pid
+
+            def close(fd):
+                real_close(fd)
+                if os.getpid() == parent and fd == pipes[0][1]:
+                    os.kill(parent, signal.SIGTERM)
+
+            def lane(i, read, write):
+                os.write(write, b"R")
+                os.read(read, 1)
+                time.sleep(30)
+
+            signal.signal(signal.SIGTERM, terminate_run)
+            os.pipe, os.fork, os.close = pipe, fork, close
+            try:
+                run_lanes(lane, 2)
+            except SystemExit:
+                assert len(workers) == 2, workers
+                for pid in workers:
+                    try:
+                        os.waitpid(pid, os.WNOHANG)
+                    except ChildProcessError:
+                        continue
+                    raise AssertionError(f"worker {pid} was not reaped")
+                raise
+            """)
+        result = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).parent,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 143, result.stderr)
+        self.assertEqual(result.stderr, "")
 
     def test_mixed_cell_reports_custom_client_and_operation_counts(self):
         lanes = [(0, 1, [1000, 4000], 0, 0)] + [(0, 1, [2000] * 4, 0, 0)] * 7
@@ -160,4 +277,24 @@ class ReplayTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(message, result.stderr)
+                self.assertNotIn("unexpected_go_call", result.stderr)
+            if os.geteuid() != 0:
+                prefix = Path(temp) / "pg"
+                bin_dir = prefix / "usr/lib/postgresql/17/bin"
+                bin_dir.mkdir(parents=True)
+                (prefix / "usr/lib/postgresql/17/lib").mkdir()
+                (prefix / "usr/share/postgresql/17/extension").mkdir(parents=True)
+                include_dir = prefix / "usr/include/postgresql/17/server"
+                include_dir.mkdir(parents=True)
+                (include_dir / "postgres.h").touch()
+                for name in ("postgres", "pg_ctl", "initdb"):
+                    binary = bin_dir / name
+                    binary.write_text("#!/bin/sh\necho 'postgres (PostgreSQL) 17.12'\n")
+                    binary.chmod(0o644 if name == "initdb" else 0o755)
+                result = subprocess.run(
+                    ["bash", str(script), str(prefix)], env=dict(env, FOUR_WAY="0"),
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("executable regular file: initdb", result.stderr)
                 self.assertNotIn("unexpected_go_call", result.stderr)

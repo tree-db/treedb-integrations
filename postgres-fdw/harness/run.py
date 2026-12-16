@@ -24,6 +24,8 @@ from types import SimpleNamespace
 base = Path(__file__).resolve().parents[1]
 from pg_support import Binary, Cluster, Conn, I64, LibPQ, PGError
 
+OWNER_DEFAULT_MAX_CONNECTIONS = 32
+
 
 def quant(samples, q):
     return round(sorted(samples)[min(len(samples) - 1, math.ceil(len(samples) * q) - 1)] / 1e3, 1)
@@ -113,7 +115,7 @@ class PGWireCluster:
 
 
 class Owner:
-    def __init__(self, area, network, output, owner_bin, *, max_connections=32):
+    def __init__(self, area, network, output, owner_bin, *, max_connections=OWNER_DEFAULT_MAX_CONNECTIONS):
         if type(max_connections) is not int or not 1 <= max_connections <= 256:
             raise ValueError("owner max_connections must be an integer between 1 and 256")
         self.area = Path(area)
@@ -134,23 +136,17 @@ class Owner:
             stale = self.area / "socket"
             if stale.is_socket() and self.addr == str(stale):
                 stale.unlink()
-        self.proc = subprocess.Popen(
-            [
-                self.owner_bin,
-                "-network",
-                self.network,
-                "-addr",
-                self.addr,
-                "-dir",
-                str(self.area / "db"),
-                "-max-connections",
-                str(self.max_connections),
-                "-drop-ack-file",
-                str(self.area / "drop-ack"),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=self.logs,
-        )
+        command = [
+            self.owner_bin,
+            "-network", self.network,
+            "-addr", self.addr,
+            "-dir", str(self.area / "db"),
+            "-drop-ack-file", str(self.area / "drop-ack"),
+        ]
+        # Older binaries selected with --owner-bin already default to 32.
+        if self.max_connections != OWNER_DEFAULT_MAX_CONNECTIONS:
+            command.extend(["-max-connections", str(self.max_connections)])
+        self.proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=self.logs)
         # Reopening after an attributed crash must replay the populated store's WAL.
         timeout = 180 if restarting else 30
         self.addr = read_child_address(self.proc, timeout, "owner", self.output)
@@ -1395,7 +1391,7 @@ if __name__ == "__main__":
     pa.add_argument("--output", required=True)
     pa.add_argument("--pg-prefix", default=str(base / "pg"))
     pa.add_argument("--owner-bin", default=str(base / "owner"))
-    pa.add_argument("--owner-max-connections", type=int, default=32)
+    pa.add_argument("--owner-max-connections", type=int, default=OWNER_DEFAULT_MAX_CONNECTIONS)
     pa.add_argument("--include-pgwire", action="store_true")
     pa.add_argument("--pgwire-bin", default=None)
     pa.add_argument("--pgwire-durability", choices=["command-wal-durable", "durable", "relaxed", "fast"], default="command-wal-durable")

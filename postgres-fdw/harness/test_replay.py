@@ -23,13 +23,14 @@ class ReplayTests(unittest.TestCase):
     def test_owner_connection_limit_is_forwarded_and_bounded(self):
         with tempfile.TemporaryDirectory() as temp, patch("run.subprocess.Popen") as popen, \
                 patch("run.read_child_address", return_value="127.0.0.1:12345"):
-            for options, want in (({}, "32"), ({"max_connections": 140}, "140")):
+            for options, want in (({}, None), ({"max_connections": 32}, None), ({"max_connections": 140}, "140")):
                 with self.subTest(options=options), patch.dict(os.environ):
                     owner = Owner(temp, "tcp", temp, "owner", **options)
                     with owner.logs:
                         owner.start()
                     argv = popen.call_args.args[0]
-                    self.assertEqual(argv[argv.index("-max-connections") + 1], want)
+                    flags = [value for flag, value in zip(argv[1::2], argv[2::2]) if flag == "-max-connections"]
+                    self.assertEqual(flags, [] if want is None else [want])
 
         for invalid in (True, 0, 257, "140"):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "max_connections"):

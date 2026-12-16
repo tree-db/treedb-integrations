@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Head-to-head multi-engine SQL benchmark: TreeDB native SQL vs PostgreSQL 17 + pgvector.
+"""Head-to-head multi-engine SQL benchmark: TreeDB Embedded SQL vs PostgreSQL 17 + pgvector.
 
 Benchmarks:
 1. HTAP (`htap_events`):
@@ -318,9 +318,9 @@ def format_markdown(
     )
 
     lines = [
-        "## Multi-Engine Native SQL vs PostgreSQL 17 (+ pgvector)",
+        "## TreeDB Embedded SQL vs PostgreSQL 17 (+ pgvector)",
         "",
-        "| Workload | Metric | TreeDB Native SQL | PostgreSQL 17 | Speedup (PG / TreeDB) |",
+        "| Workload | Metric | TreeDB Embedded SQL | PostgreSQL 17 | Speedup (PG / TreeDB) |",
         "| --- | --- | ---: | ---: | ---: |",
         f"| HTAP (`{tdb_htap['rows']:,}` rows) | Load (rows/s) | {tdb_htap['load_rows_s']:,} | {pg_htap_load} | - |",
         f"| HTAP (`GROUP BY dept`) | p50 (ms) | {tdb_htap['groupby_p50_ms']} | {pg_htap['groupby_p50_ms'] if pg_htap else 'skipped'} | {fmt_speedup(pg_htap['groupby_p50_ms'], tdb_htap['groupby_p50_ms']) if pg_htap else 'n/a'} |",

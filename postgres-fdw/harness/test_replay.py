@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import runpy
 import shlex
@@ -16,8 +17,8 @@ from unittest.mock import patch
 
 from pg_support import Cluster, I64, PGError
 from run import (
-    Owner, UPDATE_OIDS, collect_write_evidence, execute_update, make_blob, mixed_cell, plan_updates, qplan,
-    read_child_address, run_lanes, verify_write_evidence,
+    Owner, UPDATE_OIDS, cell, collect_write_evidence, execute_update, make_blob, mixed_cell, plan_updates, qplan,
+    read_child_address, run_lanes, run_native_sql_bench, verify_write_evidence,
 )
 
 
@@ -253,6 +254,24 @@ class ReplayTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stderr, "")
 
+    def test_embedded_scratch_is_removed_after_bad_child_output(self):
+        popen = subprocess.Popen
+        processes = []
+        with tempfile.TemporaryDirectory() as scratch:
+            def launch(command, **kwargs):
+                db = Path(command[command.index("-dir") + 1])
+                self.assertEqual(db.parent, Path(scratch))
+                (db / "database-pages").touch()
+                proc = popen([sys.executable, "-c",
+                              "import time; print('invalid json', flush=True); time.sleep(30)"], **kwargs)
+                processes.append(proc)
+                return proc
+
+            with patch("run.subprocess.Popen", side_effect=launch), self.assertRaises(json.JSONDecodeError):
+                run_native_sql_bench("embedded", 400, 40, 1, 128, True, scratch_dir=scratch)
+            self.assertEqual(processes[0].returncode, -signal.SIGTERM)
+            self.assertEqual(list(Path(scratch).iterdir()), [])
+
     def test_partial_worker_start_closes_pipes(self):
         pipe = os.pipe
         for fail_pipe in (True, False):
@@ -396,6 +415,23 @@ class ReplayTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 128 + signum, result.stderr)
                 self.assertEqual(result.stderr, "")
+
+    def test_standalone_write_cells_initialize_omitted_state(self):
+        update_lane = (0, 1, [1000], 0, 0)
+        for write_cell, lanes, options in (
+            (lambda **kw: cell(None, "heap_t", "update", 1, 301, 4, 0, **kw), [update_lane], {}),
+            (lambda **kw: mixed_cell(None, "heap_t", 301, 4, 0, **kw), [update_lane] * 4, {}),
+            (lambda **kw: mixed_cell(None, "heap_t", 301, 4, 0, **kw), [update_lane + (1,)] * 4,
+             {"verify_reads": True}),
+        ):
+            with self.subTest(lanes=len(lanes), options=options), \
+                    patch("run.run_lanes", return_value=lanes), patch("run.verify_updates"), \
+                    redirect_stdout(io.StringIO()):
+                explicit = {}
+                want = write_cell(write_state=explicit, **options)["update_digest"]
+                self.assertTrue(explicit)
+                self.assertEqual(write_cell(**options)["update_digest"], want)
+                self.assertEqual(write_cell(**options)["update_digest"], want)
 
     def test_mixed_cell_reports_custom_client_and_operation_counts(self):
         lanes = [(0, 1, [1000, 4000], 0, 0)] + [(0, 1, [2000] * 4, 0, 0)] * 7

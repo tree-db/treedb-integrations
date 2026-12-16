@@ -1048,6 +1048,8 @@ def cell(cluster, table, op, clients, rows, n, rep, payload_bytes=128, write_sta
     echo_payload_bytes = b"a" * payload_bytes
     is_update = op == "update"
     if is_update:
+        if write_state is None:
+            write_state = {}
         plans, expected, digest = plan_updates(write_state, rows, n, rep, clients, payload_bytes)
 
     def lane(i, rd=None, wr=None):
@@ -1147,6 +1149,8 @@ def mixed_cell(cluster, table, rows, n, rep, payload_bytes=128, write_state=None
     """Run one writer and range readers, optionally verifying every 32nd timed read per reader."""
     if clients < 2:
         raise ValueError("mixed cells require at least two clients")
+    if write_state is None:
+        write_state = {}
     before = write_state.copy() if verify_reads else None
     plans, expected, digest = plan_updates(write_state, rows, n, rep, clients, payload_bytes, mixed=True)
     timed_suffixes = {}
@@ -1324,7 +1328,7 @@ def edge(cluster, own, output):
         c.query("delete from ipc_t where id>=-56 and id<=-55")
 
 
-def run_native_sql_bench(native_bin, rows, iterations, reps, payload_bytes, mixed):
+def run_native_sql_bench(native_bin, rows, iterations, reps, payload_bytes, mixed, *, scratch_dir=None):
     cmd = [
         str(native_bin),
         "-rows",
@@ -1339,14 +1343,21 @@ def run_native_sql_bench(native_bin, rows, iterations, reps, payload_bytes, mixe
     ]
     evidence = {}
     child = SimpleNamespace(proc=None)
+    area = None
 
     def cleanup():
-        # stop_child has already killed and waited after a termination timeout.
-        with suppress(subprocess.TimeoutExpired):
-            stop_child(child.proc, timeout=10)
+        try:
+            # stop_child has already killed and waited after a termination timeout.
+            with suppress(subprocess.TimeoutExpired):
+                stop_child(child.proc, timeout=10)
+        finally:
+            if area is not None and area.exists() and (child.proc is None or child.proc.poll() is not None):
+                shutil.rmtree(area)
 
     with cleanup_child_scope(cleanup):
-        start_child(child, cmd, stderr=sys.stderr, text=True)
+        with block_termination_signals():
+            area = Path(tempfile.mkdtemp(dir=scratch_dir, prefix="embedded-"))
+        start_child(child, cmd + ["-dir", str(area)], stderr=sys.stderr, text=True)
         proc = child.proc
         for line in proc.stdout:
             line = line.strip()
@@ -1607,6 +1618,8 @@ if __name__ == "__main__":
                 edge(cluster, own, out)
 
     if a.native_sql_bin:
-        write_evidence["native_t"] = run_native_sql_bench(a.native_sql_bin, a.rows, a.iterations, a.reps, a.payload_bytes, a.mixed)
+        write_evidence["native_t"] = run_native_sql_bench(
+            a.native_sql_bin, a.rows, a.iterations, a.reps, a.payload_bytes, a.mixed, scratch_dir=out,
+        )
         arms.append("native_t")
     verify_write_evidence(write_evidence, arms, a.reps, a.mixed)

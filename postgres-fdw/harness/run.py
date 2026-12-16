@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import defaultdict
 import traceback
@@ -72,7 +73,8 @@ class PGWireServer:
         self.port = None
 
     def start(self):
-        self.proc = subprocess.Popen(
+        start_server_child(
+            self,
             [
                 self.pgwire_bin,
                 "-network",
@@ -87,8 +89,6 @@ class PGWireServer:
                 self.default_engine,
                 "-bench-tuning",
             ],
-            stdout=subprocess.PIPE,
-            stderr=self.logs,
         )
         self.addr = read_child_address(self.proc, 30, "pgwire", self.output)
         self.port = int(self.addr.rsplit(":", 1)[1])
@@ -146,7 +146,7 @@ class Owner:
         # Older binaries selected with --owner-bin already default to 32.
         if self.max_connections != OWNER_DEFAULT_MAX_CONNECTIONS:
             command.extend(["-max-connections", str(self.max_connections)])
-        self.proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=self.logs)
+        start_server_child(self, command)
         # Reopening after an attributed crash must replay the populated store's WAL.
         timeout = 180 if restarting else 30
         self.addr = read_child_address(self.proc, timeout, "owner", self.output)
@@ -175,6 +175,38 @@ def read_child_address(proc, timeout, label, output):
                 return line.decode().strip()
             break
     raise RuntimeError(f"{label} did not report a valid startup address; see logs in {output}")
+
+
+def start_server_child(server, command):
+    # A subprocess inherits the caller's signal mask. Defer Python handlers
+    # during launch so the server can still receive SIGTERM during cleanup.
+    if threading.current_thread() is not threading.main_thread():
+        server.proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=server.logs)
+        return
+
+    handlers = {}
+    pending = None
+
+    def defer_signal(signum, frame):
+        nonlocal pending
+        if pending is None:
+            pending = signum, frame
+
+    try:
+        with block_termination_signals():
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                handler = signal.getsignal(signum)
+                if callable(handler):
+                    handlers[signum] = handler
+                    signal.signal(signum, defer_signal)
+        server.proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=server.logs)
+    finally:
+        with block_termination_signals():
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
+        if pending is not None:
+            signum, frame = pending
+            handlers[signum](signum, frame)
 
 
 def stop_child(proc, kill):
@@ -956,7 +988,7 @@ def verify_update_rollback(cluster, table, payload_bytes):
 
 
 @contextmanager
-def defer_worker_signals():
+def block_termination_signals():
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
     try:
         yield previous
@@ -970,7 +1002,7 @@ def run_lanes(lane, clients):
     pipes = []
     try:
         for i in range(clients):
-            with defer_worker_signals() as original_mask, ExitStack() as pending:
+            with block_termination_signals() as original_mask, ExitStack() as pending:
                 startR, startW = os.pipe()
                 pending.callback(os.close, startR)
                 pending.callback(os.close, startW)
@@ -1005,7 +1037,7 @@ def run_lanes(lane, clients):
                 raise RuntimeError(f"worker {pid} failed before ready: {detail}")
         for i, (pid, sw, rr) in enumerate(pipes):
             os.write(sw, b"G")
-            with defer_worker_signals():
+            with block_termination_signals():
                 os.close(sw)
                 pipes[i] = pid, None, rr
         results = []
@@ -1013,7 +1045,7 @@ def run_lanes(lane, clients):
             pid, _, rr = pipes[0]
             with os.fdopen(rr, "rb", 0, closefd=False) as handle:
                 payload = handle.read()
-            with defer_worker_signals():
+            with block_termination_signals():
                 os.close(rr)
                 pipes[0] = pid, None, None
                 _, status = os.waitpid(pid, 0)
@@ -1023,7 +1055,7 @@ def run_lanes(lane, clients):
             results.append(json.loads(payload))
         return results
     finally:
-        with defer_worker_signals():
+        with block_termination_signals():
             for pid, sw, rr in pipes:
                 for fd in (sw, rr):
                     if fd is not None:
@@ -1538,14 +1570,15 @@ if __name__ == "__main__":
                     crash(cluster, own, out)
                     edge(cluster, own, out)
         finally:
-            try:
-                if pgwire_srv is not None:
-                    pgwire_srv.stop()
-            finally:
+            with block_termination_signals():
                 try:
-                    own.stop()
+                    if pgwire_srv is not None:
+                        pgwire_srv.stop()
                 finally:
-                    own.logs.close()
+                    try:
+                        own.stop()
+                    finally:
+                        own.logs.close()
 
     if a.native_sql_bin:
         write_evidence["native_t"] = run_native_sql_bench(a.native_sql_bin, a.rows, a.iterations, a.reps, a.payload_bytes, a.mixed)

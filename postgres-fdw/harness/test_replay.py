@@ -2,6 +2,7 @@ import io
 import os
 import runpy
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -101,6 +102,81 @@ class ReplayTests(unittest.TestCase):
                     else:
                         with self.assertRaisesRegex(RuntimeError, want):
                             read_child_address(proc, 0.03, "owner", "/tmp")
+
+    def test_interrupt_during_server_launch_reaps_child_before_scratch_cleanup(self):
+        script = textwrap.dedent("""\
+            import signal
+            import subprocess
+            import sys
+            import tempfile
+            from pathlib import Path
+            from unittest.mock import patch
+            from run import Owner, PGWireServer, terminate_run
+
+            server_kind, phase, signal_arg = sys.argv[1:]
+            signum = int(signal_arg)
+            popen = subprocess.Popen
+            started = []
+
+            def launch(_command, **kwargs):
+                if phase == "before":
+                    signal.raise_signal(signum)
+                child = popen([sys.executable, "-c", "import time; time.sleep(6)"], **kwargs)
+                started.append(child)
+                if phase in ("during", "restart"):
+                    signal.raise_signal(signum)
+                return child
+
+            def address(proc, *_args):
+                assert phase == "after" and proc is started[-1]
+                signal.raise_signal(signum)
+                raise AssertionError("interrupt was not delivered")
+
+            signal.signal(signal.SIGTERM, terminate_run)
+            with tempfile.TemporaryDirectory() as area:
+                if server_kind == "owner":
+                    server = Owner(area, "tcp", area, "owner")
+                else:
+                    server = PGWireServer(area, area, "pgwire")
+                if phase == "restart":
+                    server.proc = popen([sys.executable, "-c", "pass"], stdout=subprocess.PIPE)
+                    server.proc.wait()
+                    server.proc.stdout.close()
+                try:
+                    with patch("run.subprocess.Popen", launch), patch("run.read_child_address", address):
+                        try:
+                            server.start()
+                        finally:
+                            server.stop()
+                            server.logs.close()
+                except (KeyboardInterrupt, SystemExit):
+                    assert Path(area).is_dir()
+                    assert started or phase == "before"
+                    for child in started:
+                        assert server.proc is child, "child was not registered"
+                        assert child.returncode == -signal.SIGTERM, "child was not reaped"
+                    raise SystemExit(128 + signum)
+                finally:
+                    for child in started:
+                        if child.poll() is None:
+                            child.kill()
+                            child.wait()
+                        child.stdout.close()
+            """)
+        scenarios = [
+            (kind, phase, signum)
+            for kind in ("owner", "pgwire")
+            for phase, signum in (("before", signal.SIGTERM), ("during", signal.SIGTERM), ("after", signal.SIGINT))
+        ]
+        scenarios.append(("owner", "restart", signal.SIGTERM))
+        for kind, phase, signum in scenarios:
+            with self.subTest(server=kind, phase=phase):
+                result = subprocess.run(
+                    [sys.executable, "-c", script, kind, phase, str(int(signum))], cwd=Path(__file__).parent,
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 128 + signum, result.stderr)
+                self.assertEqual(result.stderr, "")
 
     def test_partial_worker_start_closes_pipes(self):
         pipe = os.pipe

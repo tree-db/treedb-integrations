@@ -21,8 +21,8 @@ import (
 	"syscall"
 	"time"
 
-	td "treedb.dev"
 	nw "github.com/tree-db/treedb-integrations/postgres-fdw/internal/nativewire"
+	td "treedb.dev"
 )
 
 const (
@@ -42,6 +42,8 @@ const (
 
 	defaultPointerThreshold = 1536
 	defaultMemtableShards   = 1
+	defaultConnectionLimit  = 32
+	ownerConnectionLimit    = 256
 )
 
 var (
@@ -1117,8 +1119,13 @@ func main() {
 	mode := flag.String("network", "unix", "unix or private loopback tcp")
 	address := flag.String("addr", "", "socket path / 127.0.0.1:0")
 	dir := flag.String("dir", "", "disposable TreeDB")
+	maxConnections := flag.Int("max-connections", defaultConnectionLimit, "maximum concurrent FDW connections (1-256)")
 	flag.StringVar(&faultFile, "drop-ack-file", "", "private test marker; consume after CommitSync but before response")
 	flag.Parse()
+	if *maxConnections < 1 || *maxConnections > ownerConnectionLimit {
+		fmt.Fprintf(os.Stderr, "-max-connections must be between 1 and %d\n", ownerConnectionLimit)
+		os.Exit(2)
+	}
 	secret := os.Getenv("FDWIPC_SECRET")
 	if len(secret) != 64 || *dir == "" || (*mode != "unix" && (*mode != "tcp" || !privateTCP(*address))) {
 		panic("private address and 64 hex-character session token required")
@@ -1151,7 +1158,7 @@ func main() {
 		connsMu.Unlock()
 	}()
 	var wg sync.WaitGroup
-	slots := make(chan struct{}, 32)
+	slots := make(chan struct{}, *maxConnections)
 	for {
 		c, err := ln.Accept()
 		if err != nil {

@@ -168,38 +168,41 @@ Keep the direct FDW (`#6107`) as the dedicated single-session fast path and comp
 
 ---
 
-## 4-Way SQL Benchmark: PostgreSQL 17 Heap vs PG 17 + TreeDB FDW vs TreeDB `pgwire` vs TreeDB Native Go `database/sql` (`#6424`)
+## Historical 4-Way SQL Benchmark: PostgreSQL 17 Heap vs PG 17 + TreeDB FDW vs TreeDB `pgwire` vs TreeDB Embedded SQL (`#6424`)
 
-Following the completion of MVCC transactions (`#6421` / PR `#6426`) and the pure-Go PostgreSQL Wire Protocol v3 server (`#6423` / PR `#6427`), `harness/run.py` and `native_sql_bench/` were extended to compare all four SQL execution architectures on identical schemas (`CREATE TABLE t (id bigint NOT NULL PRIMARY KEY, bucket bigint NOT NULL, payload bytea NOT NULL)` + `CREATE INDEX idx_bucket ON t (bucket, id)`), identical 64,000-row × 128 B datasets, identical queries, and identical durability:
+Following the completion of MVCC transactions (`#6421` / PR `#6426`) and the pure-Go PostgreSQL Wire Protocol v3 server (`#6423` / PR `#6427`), `harness/run.py` and `native_sql_bench/` were extended to compare all four SQL execution architectures on identical schemas (`CREATE TABLE t (id bigint NOT NULL PRIMARY KEY, bucket bigint NOT NULL, payload bytea NOT NULL)` + `CREATE INDEX idx_bucket ON t (bucket, id)`), and identical 64,000-row × 128 B datasets:
 
 1. **PG 17 Heap (`heap_t`)**: `psycopg2` (`libpq`) over loopback TCP → PostgreSQL 17.12 heap (`fsync=on, synchronous_commit=on`).
 2. **PG 17 + TreeDB FDW (`ipc_t`)**: `psycopg2` (`libpq`) over loopback TCP → PostgreSQL 17.12 → `treedb_ipc` → shared TreeDB owner (`ProfileCommandWALDurable`, `CommitSync`).
 3. **TreeDB `pgwire` (`pgwire_t`)**: identical `psycopg2` (`libpq`) over loopback TCP → `cmd/treedb-pgwire` (`-default-engine row -bench-tuning`, `DurabilityDurable`, synchronous fsync-on-commit) → `TreeDB/sql` (zero PostgreSQL process).
-4. **TreeDB Native Go `database/sql` (`native_t`)**: in-process Go `database/sql` (`native_sql_bench`, `ENGINE = row`, identical `PointerThreshold=1536, ValueLogCompressionOff, cow_btree, 1 shard` bench tuning, `DurabilityDurable`, synchronous fsync-on-commit) → `TreeDB/sql` (zero TCP / wire framing).
+4. **TreeDB Embedded SQL (`native_t`)**: in-process Go `database/sql` (`native_sql_bench`, `ENGINE = row`, identical `PointerThreshold=1536, ValueLogCompressionOff, cow_btree, 1 shard` bench tuning, `DurabilityDurable`, synchronous fsync-on-commit) → `TreeDB/sql` (zero TCP / wire framing).
+
+The earlier replay code assigned `payload=payload` on heap and FDW while pgwire bound a changed payload. The archived JSONL lacks per-cell input digests and changed-value readback. Treat the historical update and mixed-write rates as historical observations. For the matched write replay, follow [the current reproduction guide](README.md).
 
 ### Environment, commit, and reproduction
 
 - **Host:** bare-metal Linux `6.8.0-138-generic` x86_64 (`host185`, exclusive compute lease), Intel Core i5-11400F @ 2.60 GHz (6 cores / 12 threads), 31 GiB RAM, NVMe.
 - **Toolchains:** Go `1.26.3`, PostgreSQL `17.12` (PGDG private prefix), `psycopg2 2.9.7`, `GOMAXPROCS=4`.
 - **Commit:** Wave 5 (`eba396b63`, including PRs `#6814` [Wave 5A: state-validated refcounted `*collections.Collection` handle cache on `Connector` for warm `hnsw_search_pack_v1` hits + `m`/`ef_construction`/`ef_search` DDL options + pgvector-compatible `SET hnsw.ef_search`] and `#6817` [Wave 5B: `collectionCatalog` `rowTemplateCache`, `RowSchemaFastProjection`, cached `pkSelectFastShape` / `runPKFastExec` shared by `database/sql` and `pgwire`, single-pass `streamedRows` `strings.Builder` slab, and 24 KiB batched `pgwire` DataRow framing] under tracking issue `#6813`).
-- **Durability parity (100% apples-to-apples):** All four arms perform synchronous `fdatasync` on every write commit — PG 17 Heap (`fsync=on, synchronous_commit=on`), PG 17 + TreeDB FDW (`ProfileCommandWALDurable`, `CommitSync`), TreeDB `pgwire` (`-durability command-wal-durable`, `NativeSemanticBackend`, `CommandKindCatalogIndexMutation`), and TreeDB Native Go `database/sql` (`ProfileCommandWALDurable`, `NativeSemanticBackend`, `CommandKindCatalogIndexMutation`).
-- **Raw captures:** [`results/four_way_sql_wave5.jsonl`](results/four_way_sql_wave5.jsonl) (257 JSONL records; 3 repetitions, 1,000 iterations/op, medians reported below; all parity/crash/cancel checks passed; matched `-bench-tuning`, matched pre-checkpoint warm timing state, and real mutated-byte fsynced updates across all 4 arms, with post-run `Checkpoint()` measuring WAL-excluded footprint after timed cells) and [`results/multi_engine_vs_pg_wave5.jsonl`](results/multi_engine_vs_pg_wave5.jsonl) (head-to-head `TreeDB/sql` `ENGINE = hybrid` + `ENGINE = vector` vs PostgreSQL 17.12 + `pgvector 0.8.2` HNSW).
-- **Reproduce:**
+- **Reported durability configuration:** PG 17 Heap (`fsync=on, synchronous_commit=on`), PG 17 + TreeDB FDW (`ProfileCommandWALDurable`, `CommitSync`), TreeDB `pgwire` (`-durability command-wal-durable`, `NativeSemanticBackend`, `CommandKindCatalogIndexMutation`), and TreeDB Embedded SQL (`ProfileCommandWALDurable`, `NativeSemanticBackend`, `CommandKindCatalogIndexMutation`).
+- **Raw captures:** [`results/four_way_sql_wave5.jsonl`](results/four_way_sql_wave5.jsonl) (257 JSONL records; 3 repetitions, 1,000 iterations/op, medians reported below; all parity/crash/cancel checks passed; matched `-bench-tuning`, matched pre-checkpoint warm timing state, with post-run `Checkpoint()` measuring WAL-excluded footprint after timed cells) and [`results/multi_engine_vs_pg_wave5.jsonl`](results/multi_engine_vs_pg_wave5.jsonl) (head-to-head `TreeDB/sql` `ENGINE = hybrid` + `ENGINE = vector` vs PostgreSQL 17.12 + `pgvector 0.8.2` HNSW).
+- **Current replay:** Heap and FDW now write changed payloads and verify them. The clean `ENGINE_DIR` selects the engine commit for the new capture. The linked archives record the historical Wave 5 run described above.
   ```sh
-  PG_PRIVATE_PREFIX=/path/to/pg17 FOUR_WAY=1 NETWORK=tcp ROWS=64000 ITERATIONS=1000 REPS=3 PGWIRE_DURABILITY=command-wal-durable bash replay.sh
-  python3 harness/bench_multi_engine_vs_pg.py --pg-prefix /path/to/pg17 --native-bin ./native-sql-bench --rows 64000 --vec-rows 50000
+  ENGINE_DIR=/absolute/path/to/clean/treedb PG_PRIVATE_PREFIX=/absolute/path/to/private/pg17 \
+    FOUR_WAY=1 NETWORK=tcp ROWS=64000 ITERATIONS=1000 REPS=3 \
+    PGWIRE_DURABILITY=command-wal-durable bash postgres-fdw/replay.sh
   ```
 
 ### Bulk Load & Disk Footprint (64,000 × 128 B rows, 2,000 rows/commit, synchronous fsync per commit)
 
-| Metric | PG 17 Heap (`heap_t`) | PG 17 + TreeDB FDW (`ipc_t`) | TreeDB `pgwire` (`pgwire_t`) | TreeDB Native Go `database/sql` (`native_t`) |
+| Metric | PG 17 Heap (`heap_t`) | PG 17 + TreeDB FDW (`ipc_t`) | TreeDB `pgwire` (`pgwire_t`) | TreeDB Embedded SQL (`native_t`) |
 |---|---:|---:|---:|---:|
 | Bulk load throughput | 186,170 rows/s (`COPY`) | 167,851 rows/s (`COPY`) | 170,248 rows/s (`COPY`, **beats FDW**) | **191,310 rows/s** (`LOAD_BATCH_INSERT`, **1.03× PG Heap**) |
 | WAL-excluded post-checkpoint disk | — | 88.28 MiB (raw owner dir) | 0.25 MiB (pre-checkpoint; 52.31 MiB w/ WAL) | **16.00 MiB** (post-run `Checkpoint()`, WAL-excluded; 20.01 MiB w/ WAL) |
 
 ### 1-Client & 4-Client Query / Update Matrix (64,000 rows, median of 3 reps, TCP loopback for arms 1–3, fsync-per-commit across all 4 arms)
 
-| Workload | PG 17 Heap (`qps / p50`) | PG 17 + TreeDB FDW (`qps / p50`) | TreeDB `pgwire` (`qps / p50`) | TreeDB Native Go `database/sql` (`qps / p50`) |
+| Workload | PG 17 Heap (`qps / p50`) | PG 17 + TreeDB FDW (`qps / p50`) | TreeDB `pgwire` (`qps / p50`) | TreeDB Embedded SQL (`qps / p50`) |
 |---|---:|---:|---:|---:|
 | **1c `point`** (`WHERE id = $1`) | 27,287 / 28.1 µs | 19,324 / 44.6 µs | **29,574 / 26.0 µs (1.08× PG Heap, +92.3% vs Wave 4)** | **283,309 / 3.2 µs (10.38× PG Heap, 4.78× vs Wave 4)** |
 | **1c `hot`** (`WHERE id = $1`) | 30,590 / 26.1 µs | 18,663 / 44.8 µs | 30,125 / **25.4 µs** (0.98× PG Heap, lower p50) | **343,645 / 2.6 µs (11.23× PG Heap, 6.09× vs Wave 4)** |
@@ -207,21 +210,21 @@ Following the completion of MVCC transactions (`#6421` / PR `#6426`) and the pur
 | **1c `range128`** (`WHERE id >= $1 AND id < $2`) | **11,328 / 79.3 µs** | 6,697 / 134.0 µs | **8,149 / 105.5 µs (1.22× FDW, +20.1% vs Wave 4)** | 8,030 / 127.2 µs (**+27.2% vs Wave 4**) |
 | **1c `secondary`** (`WHERE bucket = $1 ...`) | 22,595 / 36.8 µs | 13,630 / 60.4 µs | 13,137 / 61.4 µs | **35,887 / 26.1 µs (1.59× PG Heap, +36.7% vs Wave 4)** |
 | **1c `secondary_keyonly`** (`SELECT id, bucket ...`) | 21,947 / 37.8 µs | 16,047 / 54.9 µs | 14,759 / 58.4 µs | **37,781 / 24.7 µs (1.72× PG Heap, +9.6% vs Wave 4)** |
-| **1c `update`** (`WHERE id = $1`, durable fsync) | 293 / 3,235.9 µs | 301 / 3,279.0 µs | **300 / 3,302.6 µs (1.02× PG Heap)** | **317 / 3,099.8 µs (1.08× PG Heap)** |
+| **1c `update`** (`WHERE id = $1`, durable fsync) | 293 / 3,235.9 µs | 301 / 3,279.0 µs | 300 / 3,302.6 µs | 317 / 3,099.8 µs |
 | **4c `point`** (`WHERE id = $1`) | 89,011 / 34.2 µs | 50,030 / 66.3 µs | **81,589 / 37.7 µs (92% PG Heap, 1.63× FDW, +86.2% vs Wave 4)** | **547,985 / 4.9 µs (6.16× PG Heap, 4.88× vs Wave 4)** |
 | **4c `hot`** (`WHERE id = $1`) | 88,455 / 33.6 µs | 52,681 / 63.6 µs | **81,599 / 37.1 µs (92% PG Heap, 1.55× FDW, +84.1% vs Wave 4)** | **718,627 / 4.0 µs (8.12× PG Heap, 6.47× vs Wave 4)** |
 | **4c `range8`** (`WHERE id >= $1 AND id < $2`) | 64,063 / 45.2 µs | 38,217 / 88.7 µs | **54,472 / 57.5 µs (85% PG Heap, 1.43× FDW, +33.7% vs Wave 4)** | **299,348 / 11.4 µs (4.67× PG Heap, 3.02× vs Wave 4)** |
 | **4c `range128`** (`WHERE id >= $1 AND id < $2`) | 32,106 / 105.5 µs | 19,600 / 184.0 µs | **26,937 / 120.6 µs (84% PG Heap, 1.37× FDW, +41.6% vs Wave 4)** | **52,355 / 74.2 µs (1.63× PG Heap, 2.96× vs Wave 4)** |
 | **4c `secondary`** (`WHERE bucket = $1 ...`) | 64,946 / 46.1 µs | 37,554 / 90.0 µs | 36,056 / 86.6 µs | **70,746 / 34.9 µs (1.09× PG Heap)** |
 | **4c `secondary_keyonly`** (`SELECT id, bucket ...`) | 64,450 / 48.2 µs | 40,495 / 83.3 µs | 34,486 / 90.7 µs | **101,802 / 31.9 µs (1.58× PG Heap)** |
-| **4c `update`** (`WHERE id = $1`, durable fsync) | 611 / 6,496.1 µs | 610 / 6,518.8 µs | **631 / 6,381.8 µs (1.03× PG Heap)** | **696 / 6,128.5 µs (1.14× PG Heap)** |
-| **4c `mixed_rw`** (3R+1W, durable fsync, R/W qps) | 1,868 R / 311 W | 1,768 R / 295 W | 1,741 R / 290 W | **1,935 R / 322 W (beats PG Heap & FDW)** |
+| **4c `update`** (`WHERE id = $1`, durable fsync) | 611 / 6,496.1 µs | 610 / 6,518.8 µs | 631 / 6,381.8 µs | 696 / 6,128.5 µs |
+| **4c `mixed_rw`** (3R+1W, durable fsync, R/W qps) | 1,868 R / 311 W | 1,768 R / 295 W | 1,741 R / 290 W | 1,935 R / 322 W |
 
 ### Multi-Engine SQL vs PostgreSQL 17.12 + `pgvector 0.8.2` (`host185` Bare-Metal Head-to-Head)
 
 Beyond row-table OLTP parity, `TreeDB/sql` exposes unified multi-engine storage (`ENGINE = hybrid` HTAP columnar sidecars and `ENGINE = vector` native HNSW ANN with SQL `REINDEX TABLE`) directly through standard Go `database/sql` on the same durable backend (`results/multi_engine_vs_pg_wave5.jsonl`):
 
-| Workload | Metric | TreeDB Native SQL | PostgreSQL 17.12 (+ `pgvector 0.8.2`) | Speedup (PG / TreeDB) |
+| Workload | Metric | TreeDB Embedded SQL | PostgreSQL 17.12 (+ `pgvector 0.8.2`) | Speedup (PG / TreeDB) |
 |---|---|---:|---:|---:|
 | **HTAP (`64,000` rows)** | Bulk load | 87,665 rows/s | **183,808 rows/s** | — |
 | **HTAP (`GROUP BY dept`)** | **p50 / p95** | **0.7 ms / 0.8 ms** (`column_sidecar`) | 8.1 ms / 8.5 ms | **11.57× p50 / 10.62× p95 faster** |
@@ -230,8 +233,8 @@ Beyond row-table OLTP parity, `TreeDB/sql` exposes unified multi-engine storage 
 | **Vector HNSW Build (`REINDEX TABLE`)** | **Build time** | **10.93 s** (`column_graph`) | 12.57 s (`CREATE INDEX USING hnsw`) | **1.15× faster build** |
 | **Vector Top-10 Cosine ANN** | **p50 / p95** | **0.2 ms / 0.2 ms** (`vector_filtered_ann`, **79× vs Wave 4**) | 1.3 ms / 1.8 ms (`pgvector` HNSW) | **6.50× p50 / 9.00× p95 faster** |
 
-### Layer-by-Layer Summary (100% Apples-to-Apples `ProfileCommandWALDurable` Parity)
+### Historical Layer-by-Layer Summary
 
-1. **TreeDB Native Go `database/sql` (`native_t`):** Wave 5B's cached `pkSelectFastShape` + `RowSchemaFastProjection` + `collectionCatalog.rowTemplateCache` + single-pass `streamedRows` lifted primary-key OLTP **1.27×–6.47×** (`1c point` **283k QPS / 3.2 µs**, `1c hot` **344k QPS / 2.6 µs**, `4c hot` **719k QPS / 4.0 µs**, `4c range8` **299k QPS**, `4c range128` **52.4k QPS / 74.2 µs** — flipping `4c range128` from `0.53×` to **`1.63×` faster than PostgreSQL 17.12 Heap**). Native Go `database/sql` now **beats PostgreSQL 17.12 Heap on 14 of 15 timed cells** (and bulk load) at `16.00 MiB` WAL-excluded disk.
-2. **TreeDB `pgwire` (`pgwire_t`):** Sharing `runPKFastExec` + 24 KiB batched `DataRow` framing lifted standalone TCP `pgwire` **+20% to +92%** across primary-key workloads (`1c point` **29,574 QPS / 26.0 µs — 1.08× PG 17.12 Heap over TCP**, `1c hot` **30,125 QPS / 25.4 µs**, `4c point/hot` **81.6k QPS = 92% of PG Heap**, `4c range8` **54.5k QPS**, `4c range128` **26.9k QPS = 1.37× FDW**), beating PG 17 + TreeDB FDW on every primary-key workload (`1.22×–1.63×`), bulk `COPY`, and `4c` durable updates (parity on `1c update`: `300` vs `301 QPS`) with zero PostgreSQL server process.
-3. **Multi-Engine Native SQL vs PostgreSQL 17.12 + `pgvector 0.8.2`:** Wave 5A's refcounted, state-validated `*collections.Collection` handle cache eliminated the 100% per-query `hnsw_search_pack_v1` cache miss, cutting 50k × 128d SQL cosine ANN latency **79×** (`15.8 ms` → **`0.2 ms` p50 / `0.2 ms` p95** — **`6.50×` faster p50 / `9.00×` faster p95 than `pgvector 0.8.2`**) alongside **1.15× faster HNSW build**, **11.57× faster HTAP `GROUP BY`**, and **2.98× faster HTAP point lookups** on the same pure-Go handle. (Honest caveats: for Native Go `database/sql`, `1c range128` [`8,030` vs `11,328 QPS`] is the only timed cell where PG 17 Heap still leads; for standalone TCP `pgwire`, PG 17 Heap still leads on range/secondary/4c point-hot/mixed_rw cells; and synthetic uniform 128d unit vectors yield `0.36` recall@10 at default `M=16, ef_search=64` due to curse of dimensionality, while clustered 128d vectors hit `1.000` recall@10 and `SET hnsw.ef_search = N` is now supported from SQL.)
+1. **TreeDB Embedded SQL (`native_t`):** Wave 5B's cached `pkSelectFastShape` + `RowSchemaFastProjection` + `collectionCatalog.rowTemplateCache` + single-pass `streamedRows` lifted primary-key OLTP **1.27×–6.47×** (`1c point` **283k QPS / 3.2 µs**, `1c hot` **344k QPS / 2.6 µs**, `4c hot` **719k QPS / 4.0 µs**, `4c range8` **299k QPS**, `4c range128` **52.4k QPS / 74.2 µs** — flipping `4c range128` from `0.53×` to **`1.63×` faster than PostgreSQL 17.12 Heap**). TreeDB Embedded SQL **beats PostgreSQL 17.12 Heap in 11 of 12 archived read cells** and in bulk load, with a WAL-excluded disk footprint of `16.00 MiB`.
+2. **TreeDB `pgwire` (`pgwire_t`):** Sharing `runPKFastExec` + 24 KiB batched `DataRow` framing lifted standalone TCP `pgwire` **+20% to +92%** across primary-key workloads (`1c point` **29,574 QPS / 26.0 µs — 1.08× PG 17.12 Heap over TCP**, `1c hot` **30,125 QPS / 25.4 µs**, `4c point/hot` **81.6k QPS = 92% of PG Heap**, `4c range8` **54.5k QPS**, `4c range128` **26.9k QPS = 1.37× FDW**), beating PG 17 + TreeDB FDW on every archived primary-key read workload (`1.22×–1.63×`) and bulk `COPY` with zero PostgreSQL server process.
+3. **Multi-Engine Native SQL vs PostgreSQL 17.12 + `pgvector 0.8.2`:** Wave 5A's refcounted, state-validated `*collections.Collection` handle cache eliminated the 100% per-query `hnsw_search_pack_v1` cache miss, cutting 50k × 128d SQL cosine ANN latency **79×** (`15.8 ms` → **`0.2 ms` p50 / `0.2 ms` p95** — **`6.50×` faster p50 / `9.00×` faster p95 than `pgvector 0.8.2`**) alongside **1.15× faster HNSW build**, **11.57× faster HTAP `GROUP BY`**, and **2.98× faster HTAP point lookups** on the same pure-Go handle. For TreeDB Embedded SQL, `1c range128` (`8,030` vs `11,328 QPS`) is the only archived read cell where PG 17 Heap leads. For standalone TCP `pgwire`, PG 17 Heap leads on range, secondary, and 4c point and hot read cells. Synthetic uniform 128d unit vectors yield `0.36` recall@10 at default `M=16, ef_search=64` due to the curse of dimensionality. Clustered 128d vectors reach `1.000` recall@10 and SQL supports `SET hnsw.ef_search = N`.

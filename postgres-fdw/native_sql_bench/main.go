@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	stdsql "database/sql"
 	"encoding/binary"
 	"encoding/json"
@@ -17,7 +19,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	treedb "treedb.dev"
@@ -26,8 +27,9 @@ import (
 )
 
 const (
-	engineName = "treedb_native_sql"
-	numBuckets = 128
+	engineName  = "treedb_native_sql"
+	engineLabel = "TreeDB Embedded SQL"
+	numBuckets  = 128
 )
 
 type config struct {
@@ -83,18 +85,11 @@ func newJSONEmitter(w io.Writer) *jsonEmitter {
 	return &jsonEmitter{enc: enc}
 }
 
-func (e *jsonEmitter) emit(v any) error {
+func (e *jsonEmitter) emit(v map[string]any) error {
+	v["engine_label"] = engineLabel
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.enc.Encode(v)
-}
-
-var updateMutationSeq atomic.Uint64
-
-func makeMutatedBlob(rowID int64, payloadBytes int, seq uint64) []byte {
-	buf := makeBlob(rowID, payloadBytes)
-	buf[payloadBytes-1] = 'b' + byte(seq%25)
-	return buf
 }
 
 func makeBlob(rowID int64, payloadBytes int) []byte {
@@ -257,7 +252,12 @@ func runBenchmark(ctx context.Context, cfg config, out io.Writer) error {
 		return fmt.Errorf("measure raw dir bytes: %w", err)
 	}
 
+	if err := verifyUpdateRollback(ctx, db, cfg); err != nil {
+		return fmt.Errorf("update rollback: %w", err)
+	}
+
 	// 3. Timed cells (1c and 4c) + optional 4c mixed_rw.
+	writeState := make(map[int64]byte)
 	ops := []string{"point", "hot", "range8", "range128", "secondary", "secondary_keyonly", "update"}
 	for rep := 0; rep < cfg.reps; rep++ {
 		for _, clients := range []int{1, 4} {
@@ -272,7 +272,7 @@ func runBenchmark(ctx context.Context, cfg config, out io.Writer) error {
 				if n < 10 {
 					n = 10
 				}
-				if err := runCell(ctx, db, emitter, cfg, op, clients, n, rep); err != nil {
+				if err := runCell(ctx, db, emitter, cfg, op, clients, n, rep, writeState); err != nil {
 					return fmt.Errorf("cell op=%s clients=%d rep=%d: %w", op, clients, rep, err)
 				}
 			}
@@ -282,7 +282,7 @@ func runBenchmark(ctx context.Context, cfg config, out io.Writer) error {
 			if n < 20 {
 				n = 20
 			}
-			if err := runMixedCell(ctx, db, emitter, cfg, n, rep); err != nil {
+			if err := runMixedCell(ctx, db, emitter, cfg, n, rep, writeState); err != nil {
 				return fmt.Errorf("mixed_rw rep=%d: %w", rep, err)
 			}
 		}
@@ -405,9 +405,7 @@ func queryPlan(table, op string) (string, int, error) {
 	case "point", "hot":
 		return fmt.Sprintf("SELECT id, bucket, payload FROM %s WHERE id = $1", table), 1, nil
 	case "update":
-		// NOTE: TreeDB/sql currently rejects `SET payload = payload` (*sql.IdentExpr),
-		// so pass the identical payload bytes as $2 until IdentExpr RHS is supported.
-		return fmt.Sprintf("UPDATE %s SET payload = $2 WHERE id = $1", table), 1, nil
+		return fmt.Sprintf("UPDATE %s SET payload = $2 WHERE id = $1", table), 2, nil
 	case "range8", "range128":
 		return fmt.Sprintf("SELECT id, bucket, payload FROM %s WHERE id >= $1 AND id < $2 ORDER BY id", table), 2, nil
 	case "secondary":
@@ -419,12 +417,154 @@ func queryPlan(table, op string) (string, int, error) {
 	}
 }
 
+type update struct {
+	id      int64
+	payload []byte
+}
+
+type laneUpdates struct {
+	warm  []update
+	timed []update
+}
+
+type updatePlan struct {
+	lanes    []laneUpdates
+	expected map[int64][]byte
+	digest   string
+}
+
+// planUpdates matches run.py's write stream, including warmup, across all four arms.
+// Planning outside the timed span keeps payload generation and verification off the clock.
+func planUpdates(cfg config, state map[int64]byte, clients, n, rep int, mixed bool) updatePlan {
+	writers, stride, warmCount := clients, clients, 12
+	if mixed {
+		writers, stride, warmCount = 1, 1, 8
+		n = max(10, n/2)
+	}
+	plan := updatePlan{
+		lanes:    make([]laneUpdates, writers),
+		expected: make(map[int64][]byte),
+	}
+	hash := sha256.New()
+	var key [8]byte
+	warmSpan := max(1, (cfg.rows-300)/stride)
+	span := uint64(max(1, (cfg.rows-257)/stride))
+	for i := range plan.lanes {
+		rng := uint64(23 + 17*i + 71*rep)
+		if mixed {
+			rng = uint64(101 + 73*rep)
+		}
+		writes := make([]update, 0, warmCount+n)
+		for j := 0; j < warmCount+n; j++ {
+			index := j * 31 % warmSpan
+			if j >= warmCount {
+				rng = rng*6364136223846793005 + 1
+				index = int((rng >> 32) % span)
+			}
+			id := int64(index*stride + i)
+			suffix := byte('b')
+			if state[id] == suffix {
+				suffix = 'c'
+			}
+			state[id] = suffix
+			payload := makeBlob(id, cfg.payloadBytes)
+			payload[len(payload)-1] = suffix
+			plan.expected[id] = payload
+			writes = append(writes, update{id: id, payload: payload})
+			binary.BigEndian.PutUint64(key[:], uint64(id))
+			_, _ = hash.Write(key[:])
+			_, _ = hash.Write(payload)
+		}
+		plan.lanes[i] = laneUpdates{warm: writes[:warmCount], timed: writes[warmCount:]}
+	}
+	plan.digest = fmt.Sprintf("%x", hash.Sum(nil))
+	return plan
+}
+
+func execUpdate(ctx context.Context, stmt *stdsql.Stmt, write update) (int64, int64, error) {
+	const maxRetries = 20
+	var total int64
+	for retries := int64(0); ; retries++ {
+		t0 := time.Now()
+		res, err := stmt.ExecContext(ctx, write.id, write.payload)
+		total += time.Since(t0).Nanoseconds()
+		if err != nil {
+			if retries < maxRetries && isRetryableConflict(err) {
+				continue
+			}
+			return 0, retries, err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return 0, retries, err
+		}
+		if affected != 1 {
+			return 0, retries, fmt.Errorf("update id=%d affected=%d want 1", write.id, affected)
+		}
+		return total, retries, nil
+	}
+}
+
+func verifyUpdates(ctx context.Context, db *stdsql.DB, table string, expected map[int64][]byte) error {
+	stmt, err := db.PrepareContext(ctx, fmt.Sprintf("SELECT payload FROM %s WHERE id = $1", table))
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for k, want := range expected {
+		var got []byte
+		if err := stmt.QueryRowContext(ctx, k).Scan(&got); err != nil {
+			return err
+		}
+		if !bytes.Equal(got, want) {
+			return fmt.Errorf("committed payload mismatch for id=%d", k)
+		}
+	}
+	return nil
+}
+
+func verifyUpdateRollback(ctx context.Context, db *stdsql.DB, cfg config) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	query, _, err := queryPlan(cfg.table, "update")
+	if err != nil {
+		return err
+	}
+	stmt, err := tx.PrepareContext(ctx, query)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	original := makeBlob(0, cfg.payloadBytes)
+	changed := append([]byte(nil), original...)
+	changed[len(changed)-1] = 'b'
+	if _, _, err := execUpdate(ctx, stmt, update{id: 0, payload: changed}); err != nil {
+		return err
+	}
+	var got []byte
+	query = fmt.Sprintf("SELECT payload FROM %s WHERE id = $1", cfg.table)
+	if err := tx.QueryRowContext(ctx, query, int64(0)).Scan(&got); err != nil {
+		return err
+	}
+	if !bytes.Equal(got, changed) {
+		return errors.New("updated payload not visible inside transaction")
+	}
+	if err := tx.Rollback(); err != nil {
+		return err
+	}
+	return verifyUpdates(ctx, db, cfg.table, map[int64][]byte{0: original})
+}
+
 type laneResult struct {
-	start   time.Time
-	end     time.Time
-	ns      []int64
-	retries int64
-	err     error
+	start       time.Time
+	end         time.Time
+	ns          []int64
+	retries     int64
+	warmRetries int64
+	err         error
 }
 
 func execTimedOp(
@@ -445,31 +585,6 @@ func execTimedOp(
 		args = []any{k, k + rangeRows}
 	case 3:
 		args = []any{k % numBuckets, k, k + 256}
-	}
-
-	if op == "update" {
-		seq := updateMutationSeq.Add(1)
-		updateArgs := []any{k, makeMutatedBlob(k, payloadBytes, seq)}
-		var retries int64
-		t0 := time.Now()
-		for {
-			res, err := stmt.ExecContext(ctx, updateArgs...)
-			if err != nil {
-				if isRetryableConflict(err) {
-					retries++
-					continue
-				}
-				return 0, retries, err
-			}
-			aff, err := res.RowsAffected()
-			if err != nil {
-				return 0, retries, err
-			}
-			if aff != 1 {
-				return 0, retries, fmt.Errorf("update id=%d affected=%d want 1", k, aff)
-			}
-			return time.Since(t0).Nanoseconds(), retries, nil
-		}
 	}
 
 	t0 := time.Now()
@@ -546,8 +661,7 @@ func execTimedOp(
 				return fmt.Errorf("op=%s k=%d row=%d got (id=%d,bucket=%d) want (%d,%d)", op, k, idx, id, bucket, wantID, wantID%numBuckets)
 			}
 			if op != "secondary_keyonly" {
-				// Updates mutate the trailing byte to force a real durable write;
-				// verify payload length and 8-byte row-ID prefix.
+				// Each write cell separately verifies the exact committed bytes.
 				if len(payload) != payloadBytes || binary.BigEndian.Uint64(payload[:8]) != uint64(wantID) {
 					return fmt.Errorf("op=%s k=%d row=%d payload mismatch (len=%d want %d)", op, k, idx, len(payload), payloadBytes)
 				}
@@ -575,6 +689,7 @@ func runCell(
 	clients int,
 	n int,
 	rep int,
+	writeState map[int64]byte,
 ) error {
 	sqlStr, arity, err := queryPlan(cfg.table, op)
 	if err != nil {
@@ -585,6 +700,11 @@ func runCell(
 		rangeRows = 128
 	}
 
+	isUpdate := op == "update"
+	var plan updatePlan
+	if isUpdate {
+		plan = planUpdates(cfg, writeState, clients, n, rep, false)
+	}
 	results := make([]laneResult, clients)
 	var readyWG sync.WaitGroup
 	readyWG.Add(clients)
@@ -612,6 +732,11 @@ func runCell(
 			}
 			defer stmt.Close()
 
+			if isUpdate {
+				results[i] = runUpdateLane(ctx, stmt, plan.lanes[i], &readyWG, startGate)
+				return
+			}
+
 			// Warmup: 12 iterations matching run.py.
 			warmMod := cfg.rows - 300
 			if warmMod < 1 {
@@ -635,13 +760,7 @@ func runCell(
 			t0 := time.Now()
 			for j := 0; j < n; j++ {
 				var k int64
-				if op == "update" {
-					span := (cfg.rows - 257) / clients
-					if span < 1 {
-						span = 1
-					}
-					k = int64(rng.Intn(span)*clients + i)
-				} else if op == "hot" {
+				if op == "hot" {
 					lim := cfg.rows - 257
 					if lim > 32 {
 						lim = 32
@@ -695,7 +814,7 @@ func runCell(
 		wall = 1e-9
 	}
 
-	return emitter.emit(map[string]any{
+	record := map[string]any{
 		"op":            op,
 		"table":         cfg.table,
 		"engine":        engineName,
@@ -709,7 +828,13 @@ func runCell(
 		"p95_us":        quantUs(allNs, 0.95),
 		"p99_us":        quantUs(allNs, 0.99),
 		"retries":       totalRetry,
-	})
+	}
+	if isUpdate {
+		if err := recordUpdateEvidence(ctx, db, cfg.table, record, results, plan); err != nil {
+			return err
+		}
+	}
+	return emitter.emit(record)
 }
 
 func runMixedCell(
@@ -719,15 +844,16 @@ func runMixedCell(
 	cfg config,
 	n int,
 	rep int,
+	writeState map[int64]byte,
 ) error {
 	const clients = 4
+	plan := planUpdates(cfg, writeState, clients, n, rep, true)
 	results := make([]laneResult, clients)
 	var readyWG sync.WaitGroup
 	readyWG.Add(clients)
 	startGate := make(chan struct{})
 	var doneWG sync.WaitGroup
 	doneWG.Add(clients)
-	var retries atomic.Int64
 
 	for i := 0; i < clients; i++ {
 		i := i
@@ -760,6 +886,11 @@ func runMixedCell(
 			}
 			defer stmt.Close()
 
+			if isWriter {
+				results[i] = runUpdateLane(ctx, stmt, plan.lanes[0], &readyWG, startGate)
+				return
+			}
+
 			warmMod := cfg.rows - 300
 			if warmMod < 1 {
 				warmMod = 1
@@ -777,24 +908,14 @@ func runMixedCell(
 			<-startGate
 
 			rng := rand.New(rand.NewSource(int64(101 + 19*i + 73*rep)))
-			iters := n
-			if isWriter {
-				iters = n / 2
-				if iters < 10 {
-					iters = 10
-				}
-			}
-			ns := make([]int64, 0, iters)
+			ns := make([]int64, 0, n)
 			t0 := time.Now()
-			for j := 0; j < iters; j++ {
+			for j := 0; j < n; j++ {
 				k := int64(rng.Intn(cfg.rows - 257))
-				d, r, err := execTimedOp(ctx, stmt, op, arity, 128, cfg.payloadBytes, k, j%32 == 0)
+				d, _, err := execTimedOp(ctx, stmt, op, arity, 128, cfg.payloadBytes, k, j%32 == 0)
 				if err != nil {
 					results[i].err = err
 					return
-				}
-				if r > 0 {
-					retries.Add(r)
 				}
 				ns = append(ns, d)
 			}
@@ -837,7 +958,7 @@ func runMixedCell(
 		wall = 1e-9
 	}
 
-	return emitter.emit(map[string]any{
+	record := map[string]any{
 		"op":            "mixed_rw",
 		"table":         cfg.table,
 		"engine":        engineName,
@@ -853,6 +974,53 @@ func runMixedCell(
 		"write_p50_us":  quantUs(wNs, 0.50),
 		"write_p95_us":  quantUs(wNs, 0.95),
 		"write_p99_us":  quantUs(wNs, 0.99),
-		"retries":       retries.Load(),
-	})
+		"retries":       results[0].retries,
+	}
+	if err := recordUpdateEvidence(ctx, db, cfg.table, record, results, plan); err != nil {
+		return err
+	}
+	return emitter.emit(record)
+}
+
+func runUpdateLane(ctx context.Context, stmt *stdsql.Stmt, plan laneUpdates, ready *sync.WaitGroup, gate <-chan struct{}) laneResult {
+	var result laneResult
+	for j, write := range plan.warm {
+		_, retries, err := execUpdate(ctx, stmt, write)
+		if err != nil {
+			result.err = fmt.Errorf("update warmup j=%d: %w", j, err)
+			ready.Done()
+			return result
+		}
+		result.warmRetries += retries
+	}
+	ready.Done()
+	<-gate
+
+	result.ns = make([]int64, 0, len(plan.timed))
+	result.start = time.Now()
+	for _, write := range plan.timed {
+		d, retries, err := execUpdate(ctx, stmt, write)
+		if err != nil {
+			result.err = err
+			return result
+		}
+		result.ns = append(result.ns, d)
+		result.retries += retries
+	}
+	result.end = time.Now()
+	return result
+}
+
+func recordUpdateEvidence(ctx context.Context, db *stdsql.DB, table string, record map[string]any, results []laneResult, plan updatePlan) error {
+	if err := verifyUpdates(ctx, db, table, plan.expected); err != nil {
+		return err
+	}
+	var warmRetries int64
+	for _, result := range results {
+		warmRetries += result.warmRetries
+	}
+	record["update_digest"] = plan.digest
+	record["verified_updates"] = len(plan.expected)
+	record["warmup_retries"] = warmRetries
+	return nil
 }

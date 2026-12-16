@@ -178,6 +178,81 @@ class ReplayTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 128 + signum, result.stderr)
                 self.assertEqual(result.stderr, "")
 
+    def test_interrupted_teardown_and_embedded_launch_reap_children(self):
+        script = textwrap.dedent("""\
+            import runpy
+            import signal
+            import subprocess
+            import sys
+            import tempfile
+            from pathlib import Path
+            from unittest.mock import patch
+            import run
+
+            scenario = sys.argv[1]
+            popen = subprocess.Popen
+            sigmask = signal.pthread_sigmask
+            child = None
+            interrupt_mask = False
+
+            def launch(_command, **kwargs):
+                global child
+                child = popen([sys.executable, '-c',
+                               "import time; print('127.0.0.1:9234', flush=True); time.sleep(30)"], **kwargs)
+                if scenario == 'embedded':
+                    signal.raise_signal(signal.SIGTERM)
+                return child
+
+            def before_mask(how, signums):
+                global interrupt_mask
+                if interrupt_mask and how == signal.SIG_BLOCK:
+                    interrupt_mask = False
+                    signal.raise_signal(signal.SIGTERM)
+                return sigmask(how, signums)
+
+            class InterruptedCluster:
+                def __enter__(self):
+                    global interrupt_mask
+                    interrupt_mask = True
+                    if scenario == 'second stop':
+                        signal.raise_signal(signal.SIGTERM)
+                    raise RuntimeError('start teardown after cluster error')
+
+                def __exit__(self, *_):
+                    return False
+
+            signal.signal(signal.SIGTERM, run.terminate_run)
+            with tempfile.TemporaryDirectory() as output:
+                try:
+                    with patch('subprocess.Popen', launch), patch('signal.pthread_sigmask', before_mask):
+                        if scenario == 'embedded':
+                            run.run_native_sql_bench('stub', 400, 40, 1, 128, True)
+                        else:
+                            argv = ['run.py', '--output', output, '--network', 'tcp']
+                            with patch('pg_support.Cluster', lambda *_: InterruptedCluster()), \\
+                                    patch('shutil.which', return_value=None), patch.object(sys, 'argv', argv):
+                                runpy.run_path(run.__file__, run_name='__main__')
+                except SystemExit as error:
+                    assert error.code == 128 + signal.SIGTERM, error
+                    assert not interrupt_mask and child is not None
+                    assert child.returncode == -signal.SIGTERM, 'child was not reaped'
+                    assert not tuple(Path(output).glob('owner-*')), 'scratch was not removed'
+                else:
+                    raise AssertionError('SIGTERM was not delivered')
+                finally:
+                    if child is not None:
+                        if child.poll() is None:
+                            child.kill()
+                            child.wait()
+                        child.stdout.close()
+            """)
+        for scenario in ("first stop", "second stop", "embedded"):
+            with self.subTest(scenario=scenario):
+                result = subprocess.run([sys.executable, "-c", script, scenario], cwd=Path(__file__).parent,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, "")
+
     def test_partial_worker_start_closes_pipes(self):
         pipe = os.pipe
         for fail_pipe in (True, False):
@@ -249,6 +324,78 @@ class ReplayTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 143, result.stderr)
         self.assertEqual(result.stderr, "")
+
+    def test_signal_before_failed_worker_cleanup_reaps_its_peer(self):
+        script = textwrap.dedent("""\
+            import os
+            import signal
+            import sys
+            import time
+            from unittest.mock import patch
+            from run import install_run_signal_handlers, run_lanes
+
+            signum = int(sys.argv[1])
+            real_read, real_fork = os.read, os.fork
+            real_sigmask = signal.pthread_sigmask
+            peers = []
+            interrupt = False
+            parent = os.getpid()
+
+            def fork():
+                pid = real_fork()
+                if pid:
+                    peers.append(pid)
+                return pid
+
+            def read(fd, size):
+                result = real_read(fd, size)
+                if os.getpid() == parent and size == 65536:
+                    global interrupt
+                    interrupt = True
+                return result
+
+            def mask(how, signums):
+                global interrupt
+                if how == signal.SIG_BLOCK and interrupt:
+                    interrupt = False
+                    signal.raise_signal(signum)
+                return real_sigmask(how, signums)
+
+            def lane(i, _read, _write):
+                if i == 0:
+                    raise RuntimeError("break before worker readiness")
+                time.sleep(30)
+
+            install_run_signal_handlers()
+            try:
+                with patch("os.fork", fork), patch("os.read", read), patch("signal.pthread_sigmask", mask):
+                    run_lanes(lane, 2)
+            except (KeyboardInterrupt, SystemExit):
+                assert len(peers) == 2 and not interrupt
+                for pid in reversed(peers):
+                    try:
+                        exited, _ = os.waitpid(pid, os.WNOHANG)
+                    except ChildProcessError:
+                        continue
+                    raise AssertionError(f"worker {pid} was not reaped, still_alive={exited == 0}")
+                raise SystemExit(128 + signum)
+            finally:
+                for pid in peers:
+                    try:
+                        if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                            os.kill(pid, signal.SIGKILL)
+                            os.waitpid(pid, 0)
+                    except ChildProcessError:
+                        pass
+            """)
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(signum=signum):
+                result = subprocess.run(
+                    [sys.executable, "-c", script, str(int(signum))], cwd=Path(__file__).parent,
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 128 + signum, result.stderr)
+                self.assertEqual(result.stderr, "")
 
     def test_mixed_cell_reports_custom_client_and_operation_counts(self):
         lanes = [(0, 1, [1000, 4000], 0, 0)] + [(0, 1, [2000] * 4, 0, 0)] * 7
@@ -332,6 +479,55 @@ class ReplayTests(unittest.TestCase):
         for invalid in (True, 3, "140", 140.5):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "max_connections"):
                 Cluster(SimpleNamespace(max_connections=invalid), "test")
+
+    def test_private_cluster_interrupt_waits_for_pg_ctl(self):
+        socket_mask = signal.pthread_sigmask
+        original = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+
+        def interrupt(signum, _frame):
+            raise SystemExit(128 + signum)
+
+        with tempfile.TemporaryDirectory() as temp, patch("pg_support.LibPQ"), \
+                patch("pg_support.os.geteuid", return_value=1000):
+            args = SimpleNamespace(pg_bindir=temp, pg_sharedir=None, work_dir=temp, output=Path(temp))
+            try:
+                for signum in original:
+                    signal.signal(signum, interrupt)
+                    for phase in ("start", "stop"):
+                        with self.subTest(signum=signum, phase=phase):
+                            cluster = Cluster(args, "signal")
+                            called = []
+
+                            def pg(utility, *argv):
+                                if utility == "initdb":
+                                    return
+                                action = argv[-1]
+                                pid_file = cluster.data / "postmaster.pid"
+                                if action == phase:
+                                    signal.raise_signal(signum)
+                                if action == "start":
+                                    cluster.data.mkdir()
+                                    cluster.log.touch()
+                                    pid_file.touch()
+                                elif action == "stop":
+                                    pid_file.unlink()
+                                called.append(action)
+
+                            with patch.object(cluster, "pg", pg), patch.object(cluster, "connection") as connection:
+                                connection.return_value.__enter__.return_value.scalar.side_effect = (
+                                    lambda setting: os.fsencode(cluster.data) if setting == "SHOW data_directory" else b"on"
+                                )
+                                with self.assertRaises(SystemExit) as error:
+                                    with cluster:
+                                        pass
+                                self.assertEqual(error.exception.code, 128 + signum)
+                                self.assertEqual(called, ["start", "stop"])
+                                self.assertFalse(cluster.work.exists())
+                                self.assertTrue((args.output / "signal.postgres.log").is_file())
+                                self.assertNotIn(signum, socket_mask(signal.SIG_BLOCK, set()))
+            finally:
+                for sig, handler in original.items():
+                    signal.signal(sig, handler)
 
     def test_matched_update_plan(self):
         for table in ("heap_t", "ipc_t", "pgwire_t"):

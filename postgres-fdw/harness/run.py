@@ -13,17 +13,19 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from collections import defaultdict
 import traceback
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from errno import EBADF
 from pathlib import Path
 from types import SimpleNamespace
 
 base = Path(__file__).resolve().parents[1]
-from pg_support import Binary, Cluster, Conn, I64, LibPQ, PGError
+from pg_support import (
+    Binary, Cluster, Conn, I64, LibPQ, PGError,
+    block_termination_signals, cleanup_child_scope, defer_termination_signals,
+)
 
 OWNER_DEFAULT_MAX_CONNECTIONS = 32
 
@@ -73,7 +75,7 @@ class PGWireServer:
         self.port = None
 
     def start(self):
-        start_server_child(
+        start_child(
             self,
             [
                 self.pgwire_bin,
@@ -89,6 +91,7 @@ class PGWireServer:
                 self.default_engine,
                 "-bench-tuning",
             ],
+            stderr=self.logs,
         )
         self.addr = read_child_address(self.proc, 30, "pgwire", self.output)
         self.port = int(self.addr.rsplit(":", 1)[1])
@@ -146,7 +149,7 @@ class Owner:
         # Older binaries selected with --owner-bin already default to 32.
         if self.max_connections != OWNER_DEFAULT_MAX_CONNECTIONS:
             command.extend(["-max-connections", str(self.max_connections)])
-        start_server_child(self, command)
+        start_child(self, command, stderr=self.logs)
         # Reopening after an attributed crash must replay the populated store's WAL.
         timeout = 180 if restarting else 30
         self.addr = read_child_address(self.proc, timeout, "owner", self.output)
@@ -177,46 +180,19 @@ def read_child_address(proc, timeout, label, output):
     raise RuntimeError(f"{label} did not report a valid startup address; see logs in {output}")
 
 
-def start_server_child(server, command):
-    # A subprocess inherits the caller's signal mask. Defer Python handlers
-    # during launch so the server can still receive SIGTERM during cleanup.
-    if threading.current_thread() is not threading.main_thread():
-        server.proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=server.logs)
-        return
-
-    handlers = {}
-    pending = None
-
-    def defer_signal(signum, frame):
-        nonlocal pending
-        if pending is None:
-            pending = signum, frame
-
-    try:
-        with block_termination_signals():
-            for signum in (signal.SIGINT, signal.SIGTERM):
-                handler = signal.getsignal(signum)
-                if callable(handler):
-                    handlers[signum] = handler
-                    signal.signal(signum, defer_signal)
-        server.proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=server.logs)
-    finally:
-        with block_termination_signals():
-            for signum, handler in handlers.items():
-                signal.signal(signum, handler)
-        if pending is not None:
-            signum, frame = pending
-            handlers[signum](signum, frame)
+def start_child(owner, command, **options):
+    with defer_termination_signals():
+        owner.proc = subprocess.Popen(command, stdout=subprocess.PIPE, **options)
 
 
-def stop_child(proc, kill):
+def stop_child(proc, kill=False, timeout=55):
     if proc is None:
         return
     try:
         if proc.poll() is None:
             proc.send_signal(signal.SIGKILL if kill else signal.SIGTERM)
             try:
-                proc.wait(timeout=55)
+                proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
@@ -987,20 +963,32 @@ def verify_update_rollback(cluster, table, payload_bytes):
     emit(check="update rollback", table=table, ok=True)
 
 
-@contextmanager
-def block_termination_signals():
-    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
-    try:
-        yield previous
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-
-
 def run_lanes(lane, clients):
     if clients == 1:
         return [lane(0)]
     pipes = []
-    try:
+
+    def cleanup():
+        for pid, sw, rr in pipes:
+            for fd in (sw, rr):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError as err:
+                        if err.errno != EBADF:
+                            raise
+            try:
+                if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+        pipes.clear()
+
+    with cleanup_child_scope(cleanup):
         for i in range(clients):
             with block_termination_signals() as original_mask, ExitStack() as pending:
                 startR, startW = os.pipe()
@@ -1054,25 +1042,6 @@ def run_lanes(lane, clients):
                 raise RuntimeError(f"worker {pid} exited with status {status}: {payload.decode(errors='replace')}")
             results.append(json.loads(payload))
         return results
-    finally:
-        with block_termination_signals():
-            for pid, sw, rr in pipes:
-                for fd in (sw, rr):
-                    if fd is not None:
-                        try:
-                            os.close(fd)
-                        except OSError as err:
-                            if err.errno != EBADF:
-                                raise
-                try:
-                    if os.waitpid(pid, os.WNOHANG)[0] == 0:
-                        try:
-                            os.kill(pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                        os.waitpid(pid, 0)
-                except ChildProcessError:
-                    pass
 
 
 def cell(cluster, table, op, clients, rows, n, rep, payload_bytes=128, write_state=None):
@@ -1369,27 +1338,26 @@ def run_native_sql_bench(native_bin, rows, iterations, reps, payload_bytes, mixe
         f"-mixed={'true' if mixed else 'false'}",
     ]
     evidence = {}
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=sys.stderr, text=True) as proc:
-        assert proc.stdout is not None
-        try:
-            for line in proc.stdout:
-                line = line.strip()
-                if not line:
-                    continue
-                rec = json.loads(line)
-                collect_write_evidence(evidence, rec)
-                print(line, flush=True)
-            rc = proc.wait()
-            if rc != 0:
-                raise RuntimeError(f"native_sql_bench exited with status {rc}")
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
+    child = SimpleNamespace(proc=None)
+
+    def cleanup():
+        # stop_child has already killed and waited after a termination timeout.
+        with suppress(subprocess.TimeoutExpired):
+            stop_child(child.proc, timeout=10)
+
+    with cleanup_child_scope(cleanup):
+        start_child(child, cmd, stderr=sys.stderr, text=True)
+        proc = child.proc
+        for line in proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            collect_write_evidence(evidence, rec)
+            print(line, flush=True)
+        rc = proc.wait()
+        if rc != 0:
+            raise RuntimeError(f"native_sql_bench exited with status {rc}")
     emit(check="update rollback", table="native_t", ok=True)
     return evidence
 
@@ -1443,6 +1411,52 @@ def terminate_run(signum, _frame):
     raise SystemExit(128 + signum)
 
 
+def install_run_signal_handlers():
+    stopping = False
+
+    def on_signal(signum, frame):
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            terminate_run(signum, frame)
+
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+
+
+@contextmanager
+def replay_servers(args, output, pgwire_bin):
+    area = own = pgwire = None
+
+    def cleanup():
+        try:
+            if pgwire is not None:
+                pgwire.stop()
+        finally:
+            try:
+                if own is not None:
+                    try:
+                        own.stop()
+                    finally:
+                        own.logs.close()
+            finally:
+                if area is not None and area.exists() and all(
+                    server is None or server.proc is None or server.proc.poll() is not None
+                    for server in (own, pgwire)
+                ):
+                    shutil.rmtree(area)
+
+    with cleanup_child_scope(cleanup):
+        with block_termination_signals():
+            area = Path(tempfile.mkdtemp(dir=output, prefix="owner-"))
+        own = Owner(area, args.network, output, args.owner_bin, max_connections=args.owner_max_connections)
+        own.start()
+        if pgwire_bin:
+            pgwire = PGWireServer(area, output, pgwire_bin, durability=args.pgwire_durability, default_engine="row")
+            pgwire.start()
+        yield area, own, pgwire
+
+
 if __name__ == "__main__":
     pa = argparse.ArgumentParser()
     pa.add_argument("--rows", type=int, default=120000)
@@ -1483,7 +1497,7 @@ if __name__ == "__main__":
     if a.native_sql_bin:
         bins["native-sql-bench"] = a.native_sql_bin
     binaries = build_metadata(bins, a.engine_sha)
-    signal.signal(signal.SIGTERM, terminate_run)
+    install_run_signal_handlers()
     out = Path(a.output).resolve()
     out.mkdir(parents=True, exist_ok=True)
     prefix = Path(a.pg_prefix).resolve()
@@ -1500,115 +1514,97 @@ if __name__ == "__main__":
     arms = ["heap_t", "ipc_t"]
     if pgwire_bin:
         arms.append("pgwire_t")
-    with tempfile.TemporaryDirectory(dir=out, prefix="owner-") as td:
-        own = Owner(td, a.network, out, a.owner_bin, max_connections=a.owner_max_connections)
-        pgwire_srv = None
-        pgwire_cluster = None
-        try:
-            own.start()
-            if pgwire_bin:
-                pgwire_srv = PGWireServer(td, out, pgwire_bin, durability=a.pgwire_durability, default_engine="row")
-                pgwire_srv.start()
-                pgwire_cluster = PGWireCluster(pgwire_srv.port)
-            with Cluster(args, "ipc") as cluster:
+    with replay_servers(a, out, pgwire_bin) as (td, own, pgwire_srv):
+        pgwire_cluster = PGWireCluster(pgwire_srv.port) if pgwire_srv is not None else None
+        with Cluster(args, "ipc") as cluster:
+            with cluster.connection() as c:
+                pg_version = c.scalar("SHOW server_version").decode()
+                if int(c.scalar("SHOW server_version_num")) // 10000 != 17:
+                    raise RuntimeError(f"private PostgreSQL 17 required, got {pg_version}")
+                durability = {
+                    "heap_t": {g: c.scalar("SHOW " + g).decode()
+                               for g in ("fsync", "synchronous_commit", "full_page_writes")},
+                    "ipc_t": {"profile": "command-wal-durable", "acknowledgment": "CommitSync"},
+                }
+                versions = {"postgresql": pg_version}
+                c.query(f"CREATE TABLE heap_t ({schema}, PRIMARY KEY (id))")
+                c.query("CREATE INDEX heap_t_bucket_id ON heap_t (bucket, id)")
+                c.query("CREATE EXTENSION treedb_ipc")
+                versions["fdw_extension"] = c.scalar(
+                    "SELECT extversion FROM pg_extension WHERE extname='treedb_ipc'"
+                ).decode()
+                c.query("CREATE SERVER svc FOREIGN DATA WRAPPER treedb_ipc")
+                for tbl, store in [("ipc_t", "bench"), ("ipc_echo", "echo")]:
+                    c.query(f"CREATE FOREIGN TABLE {tbl} ({schema}) SERVER svc OPTIONS (store '{store}')")
+            if pgwire_cluster is not None:
+                with pgwire_cluster.connection() as c:
+                    versions["pgwire"] = c.scalar("SHOW server_version").decode()
+                    durability["pgwire_t"] = {"profile": a.pgwire_durability}
+                    c.query("CREATE TABLE pgwire_t (id bigint NOT NULL PRIMARY KEY, bucket bigint NOT NULL, payload bytea NOT NULL)")
+                    c.query("CREATE INDEX idx_bucket ON pgwire_t (bucket, id)")
+            if a.native_sql_bin:
+                durability["native_t"] = {"profile": "command-wal-durable", "label": "TreeDB Embedded SQL"}
+            emit(op="run_metadata", engine_sha=a.engine_sha, binaries=binaries, versions=versions,
+                 durability=durability, rows=a.rows, payload_bytes=a.payload_bytes,
+                 iterations=a.iterations, reps=a.reps, network=a.network,
+                 owner_max_connections=a.owner_max_connections)
+            correctness(cluster, own, check_v2=not a.baseline_compat)
+            probe(cluster, a.network)
+            for t in ("heap_t", "ipc_t"):
                 with cluster.connection() as c:
-                    pg_version = c.scalar("SHOW server_version").decode()
-                    if int(c.scalar("SHOW server_version_num")) // 10000 != 17:
-                        raise RuntimeError(f"private PostgreSQL 17 required, got {pg_version}")
-                    durability = {
-                        "heap_t": {g: c.scalar("SHOW " + g).decode()
-                                   for g in ("fsync", "synchronous_commit", "full_page_writes")},
-                        "ipc_t": {"profile": "command-wal-durable", "acknowledgment": "CommitSync"},
-                    }
-                    versions = {"postgresql": pg_version}
-                    c.query(f"CREATE TABLE heap_t ({schema}, PRIMARY KEY (id))")
-                    c.query("CREATE INDEX heap_t_bucket_id ON heap_t (bucket, id)")
-                    c.query("CREATE EXTENSION treedb_ipc")
-                    versions["fdw_extension"] = c.scalar(
-                        "SELECT extversion FROM pg_extension WHERE extname='treedb_ipc'"
-                    ).decode()
-                    c.query("CREATE SERVER svc FOREIGN DATA WRAPPER treedb_ipc")
-                    for tbl, store in [("ipc_t", "bench"), ("ipc_echo", "echo")]:
-                        c.query(f"CREATE FOREIGN TABLE {tbl} ({schema}) SERVER svc OPTIONS (store '{store}')")
-                if pgwire_cluster is not None:
-                    with pgwire_cluster.connection() as c:
-                        versions["pgwire"] = c.scalar("SHOW server_version").decode()
-                        durability["pgwire_t"] = {"profile": a.pgwire_durability}
-                        c.query("CREATE TABLE pgwire_t (id bigint NOT NULL PRIMARY KEY, bucket bigint NOT NULL, payload bytea NOT NULL)")
-                        c.query("CREATE INDEX idx_bucket ON pgwire_t (bucket, id)")
-                if a.native_sql_bin:
-                    durability["native_t"] = {"profile": "command-wal-durable", "label": "TreeDB Embedded SQL"}
-                emit(op="run_metadata", engine_sha=a.engine_sha, binaries=binaries, versions=versions,
-                     durability=durability, rows=a.rows, payload_bytes=a.payload_bytes,
-                     iterations=a.iterations, reps=a.reps, network=a.network,
-                     owner_max_connections=a.owner_max_connections)
-                correctness(cluster, own, check_v2=not a.baseline_compat)
-                probe(cluster, a.network)
-                for t in ("heap_t", "ipc_t"):
-                    with cluster.connection() as c:
-                        seed(c, t, a.rows, a.payload_bytes)
-                    verify_update_rollback(cluster, t, a.payload_bytes)
-                emit(op="disk_footprint", table="ipc_t", rows=a.rows, payload_bytes=a.payload_bytes, bytes=dir_bytes(Path(td) / "db"))
-                if pgwire_cluster is not None:
-                    with pgwire_cluster.connection() as c:
-                        seed(c, "pgwire_t", a.rows, a.payload_bytes)
-                    verify_update_rollback(pgwire_cluster, "pgwire_t", a.payload_bytes)
-                    pgw_raw = dir_bytes(pgwire_srv.db_dir)
-                    pgw_excl = dir_bytes_excl_wal(pgwire_srv.db_dir)
-                    emit(
-                        op="disk_footprint",
-                        table="pgwire_t",
-                        engine="treedb_pgwire",
-                        rows=a.rows,
-                        payload_bytes=a.payload_bytes,
-                        bytes=pgw_raw,
-                        disk_mib=round(pgw_raw / (1024 * 1024), 2),
-                        wal_excluded_bytes=pgw_excl,
-                        wal_excluded_disk_mib=round(pgw_excl / (1024 * 1024), 2),
-                    )
-                ops = ["point", "hot", "range8", "range128", "secondary", "secondary_keyonly", "update"]
-                for r in range(a.reps):
-                    for clients in [1, 4]:
-                        for op in ops:
-                            ts = ["heap_t", "ipc_t"]
-                            if pgwire_cluster is not None:
-                                ts.append("pgwire_t")
-                            if op == "point":
-                                ts += ["sql_echo", "ipc_echo"]
-                            elif op in ("range8", "range128", "secondary", "secondary_keyonly") and a.payload_bytes == 128:
-                                ts += ["sql_echo"]
-                                if not a.baseline_compat:
-                                    ts += ["ipc_echo"]
-                            if r % 2:
-                                ts.reverse()
-                            for t in ts:
-                                n = max(10, a.iterations // (4 if op.startswith("range") or op.startswith("secondary") else 6 if op == "update" else 1))
-                                target_cluster = pgwire_cluster if t == "pgwire_t" else cluster
-                                rec = cell(target_cluster, t, op, clients, a.rows, n, r, a.payload_bytes, write_state[t])
-                                collect_write_evidence(write_evidence[t], rec)
-                    if a.mixed:
-                        mixed_tables = ["heap_t", "ipc_t"]
+                    seed(c, t, a.rows, a.payload_bytes)
+                verify_update_rollback(cluster, t, a.payload_bytes)
+            emit(op="disk_footprint", table="ipc_t", rows=a.rows, payload_bytes=a.payload_bytes, bytes=dir_bytes(Path(td) / "db"))
+            if pgwire_cluster is not None:
+                with pgwire_cluster.connection() as c:
+                    seed(c, "pgwire_t", a.rows, a.payload_bytes)
+                verify_update_rollback(pgwire_cluster, "pgwire_t", a.payload_bytes)
+                pgw_raw = dir_bytes(pgwire_srv.db_dir)
+                pgw_excl = dir_bytes_excl_wal(pgwire_srv.db_dir)
+                emit(
+                    op="disk_footprint",
+                    table="pgwire_t",
+                    engine="treedb_pgwire",
+                    rows=a.rows,
+                    payload_bytes=a.payload_bytes,
+                    bytes=pgw_raw,
+                    disk_mib=round(pgw_raw / (1024 * 1024), 2),
+                    wal_excluded_bytes=pgw_excl,
+                    wal_excluded_disk_mib=round(pgw_excl / (1024 * 1024), 2),
+                )
+            ops = ["point", "hot", "range8", "range128", "secondary", "secondary_keyonly", "update"]
+            for r in range(a.reps):
+                for clients in [1, 4]:
+                    for op in ops:
+                        ts = ["heap_t", "ipc_t"]
                         if pgwire_cluster is not None:
-                            mixed_tables.append("pgwire_t")
+                            ts.append("pgwire_t")
+                        if op == "point":
+                            ts += ["sql_echo", "ipc_echo"]
+                        elif op in ("range8", "range128", "secondary", "secondary_keyonly") and a.payload_bytes == 128:
+                            ts += ["sql_echo"]
+                            if not a.baseline_compat:
+                                ts += ["ipc_echo"]
                         if r % 2:
-                            mixed_tables.reverse()
-                        for t in mixed_tables:
+                            ts.reverse()
+                        for t in ts:
+                            n = max(10, a.iterations // (4 if op.startswith("range") or op.startswith("secondary") else 6 if op == "update" else 1))
                             target_cluster = pgwire_cluster if t == "pgwire_t" else cluster
-                            rec = mixed_cell(target_cluster, t, a.rows, max(20, a.iterations // 4), r, a.payload_bytes, write_state[t])
+                            rec = cell(target_cluster, t, op, clients, a.rows, n, r, a.payload_bytes, write_state[t])
                             collect_write_evidence(write_evidence[t], rec)
-                if not a.no_crashes:
-                    crash(cluster, own, out)
-                    edge(cluster, own, out)
-        finally:
-            with block_termination_signals():
-                try:
-                    if pgwire_srv is not None:
-                        pgwire_srv.stop()
-                finally:
-                    try:
-                        own.stop()
-                    finally:
-                        own.logs.close()
+                if a.mixed:
+                    mixed_tables = ["heap_t", "ipc_t"]
+                    if pgwire_cluster is not None:
+                        mixed_tables.append("pgwire_t")
+                    if r % 2:
+                        mixed_tables.reverse()
+                    for t in mixed_tables:
+                        target_cluster = pgwire_cluster if t == "pgwire_t" else cluster
+                        rec = mixed_cell(target_cluster, t, a.rows, max(20, a.iterations // 4), r, a.payload_bytes, write_state[t])
+                        collect_write_evidence(write_evidence[t], rec)
+            if not a.no_crashes:
+                crash(cluster, own, out)
+                edge(cluster, own, out)
 
     if a.native_sql_bin:
         write_evidence["native_t"] = run_native_sql_bench(a.native_sql_bin, a.rows, a.iterations, a.reps, a.payload_bytes, a.mixed)

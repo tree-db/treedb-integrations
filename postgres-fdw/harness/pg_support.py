@@ -8,15 +8,75 @@ from pathlib import Path
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 
 I64 = struct.Struct("!q")
 ROW_FIELDS = struct.Struct("!hiqiq")
 PG_COMMAND_OK, PG_TUPLES_OK, PG_COPY_IN = 1, 2, 4
+
+
+@contextmanager
+def block_termination_signals():
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        yield previous
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+@contextmanager
+def cleanup_child_scope(cleanup):
+    try:
+        try:
+            yield
+        finally:
+            with block_termination_signals():
+                cleanup()
+    except (KeyboardInterrupt, SystemExit):
+        # A handled signal can arrive as cleanup begins, before the mask
+        # applies. Retry the idempotent cleanup before propagating it.
+        with block_termination_signals():
+            cleanup()
+        raise
+
+
+@contextmanager
+def defer_termination_signals():
+    # Let subprocesses retain their normal signal mask while deferring parent
+    # handlers until acquisition is complete and the caller can clean up.
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    handlers = {}
+    pending = None
+
+    def defer_signal(signum, frame):
+        nonlocal pending
+        if pending is None:
+            pending = signum, frame
+
+    try:
+        with block_termination_signals():
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                handler = signal.getsignal(signum)
+                if callable(handler):
+                    handlers[signum] = handler
+                    signal.signal(signum, defer_signal)
+        yield
+    finally:
+        with block_termination_signals():
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
+        if pending is not None:
+            signum, frame = pending
+            handlers[signum](signum, frame)
 
 
 class PGError(RuntimeError):
@@ -181,6 +241,7 @@ class Cluster:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             env=self.env,
+            start_new_session=True,
             timeout=90,
         )
         if result.returncode:
@@ -188,12 +249,13 @@ class Cluster:
 
     def __enter__(self):
         try:
-            self.tmp = tempfile.TemporaryDirectory(
-                prefix="treedb-pg-", dir=self.args.work_dir
-            )
-            self.work = Path(self.tmp.name)
-            self.data = self.work / "data"
-            self.log = self.work / "postgres.log"
+            with block_termination_signals():
+                self.tmp = tempfile.TemporaryDirectory(
+                    prefix="treedb-pg-", dir=self.args.work_dir
+                )
+                self.work = Path(self.tmp.name)
+                self.data = self.work / "data"
+                self.log = self.work / "postgres.log"
             with socket.socket(socket.AF_INET) as probe:
                 probe.bind(("127.0.0.1", 0))
                 self.port = probe.getsockname()[1]
@@ -242,19 +304,20 @@ class Cluster:
             ]
             if self.max_connections is not None:
                 cfg.extend(["-c", f"max_connections={self.max_connections}"])
-            self.pg(
-                "pg_ctl",
-                "-D",
-                self.data,
-                "-l",
-                self.log,
-                "-w",
-                "-t",
-                "30",
-                "-o",
-                shlex.join(cfg),
-                "start",
-            )
+            with defer_termination_signals():
+                self.pg(
+                    "pg_ctl",
+                    "-D",
+                    self.data,
+                    "-l",
+                    self.log,
+                    "-w",
+                    "-t",
+                    "30",
+                    "-o",
+                    shlex.join(cfg),
+                    "start",
+                )
             with self.connection() as db:
                 if db.scalar("SHOW data_directory") != os.fsencode(self.data):
                     raise RuntimeError(
@@ -272,9 +335,14 @@ class Cluster:
             raise
 
     def __exit__(self, *_):
-        stop_error = None
+        with cleanup_child_scope(self._cleanup):
+            pass
+
+    def _cleanup(self):
+        if self.tmp is None:
+            return
         try:
-            if self.tmp and (self.data / "postmaster.pid").exists():
+            if (self.data / "postmaster.pid").exists():
                 self.pg(
                     "pg_ctl",
                     "-D",
@@ -286,20 +354,18 @@ class Cluster:
                     "immediate",
                     "stop",
                 )
-        except BaseException as error:
-            stop_error = error
+        except Exception as error:
             self.tmp._finalizer.detach()
+            raise RuntimeError(
+                f"private cluster cleanup failed; preserved {self.data}"
+            ) from error
         finally:
-            if self.tmp and self.log.is_file():
+            if self.log.is_file():
                 shutil.copyfile(
                     self.log, self.args.output / f"{self.label}.postgres.log"
                 )
-            if not stop_error and self.tmp:
-                self.tmp.cleanup()
-        if stop_error:
-            raise RuntimeError(
-                f"private cluster cleanup failed; preserved {self.data}"
-            ) from stop_error
+        self.tmp.cleanup()
+        self.tmp = None
 
     @contextmanager
     def connection(self):

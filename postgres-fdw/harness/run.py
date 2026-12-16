@@ -1159,11 +1159,35 @@ def cell(cluster, table, op, clients, rows, n, rep, payload_bytes=128, write_sta
     return rec
 
 
-def mixed_cell(cluster, table, rows, n, rep, payload_bytes=128, write_state=None, *, clients=4):
-    """Run one update writer with the remaining clients reading 128-row ranges."""
+def verify_mixed_range(wire, res, table, first, payload_bytes, write_state, timed_suffixes):
+    for offset in range(128):
+        row_id = first + offset
+        if wire.bytes_at(res, offset, 0) != I64.pack(row_id):
+            raise RuntimeError(f"{table}: mixed range id mismatch at id={row_id}")
+        if wire.bytes_at(res, offset, 1) != I64.pack(row_id % 128):
+            raise RuntimeError(f"{table}: mixed range bucket mismatch at id={row_id}")
+        payload = wire.bytes_at(res, offset, 2)
+        allowed = timed_suffixes.get(row_id)
+        if allowed is None:
+            allowed = (write_state.get(row_id, ord("a")),)
+        if payload[:-1] != make_blob(row_id, payload_bytes)[:-1] or payload[-1] not in allowed:
+            raise RuntimeError(f"{table}: mixed range payload mismatch at id={row_id}")
+
+
+def mixed_cell(cluster, table, rows, n, rep, payload_bytes=128, write_state=None, *, clients=4, verify_reads=False):
+    """Run one writer and range readers, optionally verifying every 32nd timed read per reader."""
     if clients < 2:
         raise ValueError("mixed cells require at least two clients")
+    before = write_state.copy() if verify_reads else None
     plans, expected, digest = plan_updates(write_state, rows, n, rep, clients, payload_bytes, mixed=True)
+    timed_suffixes = {}
+    if verify_reads:
+        warm, timed = plans[0]
+        # Readers cross the start barrier after every warmup update commits.
+        before.update((I64.unpack(key)[0], payload[-1]) for key, payload in warm)
+        for key, payload in timed:
+            row_id = I64.unpack(key)[0]
+            timed_suffixes.setdefault(row_id, {before.get(row_id, ord("a"))}).add(payload[-1])
 
     def lane(i, rd, wr):
         is_writer = i == 0
@@ -1191,6 +1215,7 @@ def mixed_cell(cluster, table, rows, n, rep, payload_bytes=128, write_state=None
             assert os.read(rd, 1) == b"G"
             ns = []
             retries = 0
+            verified_reads = 0
             t0 = time.monotonic()
             if is_writer:
                 for args in timed:
@@ -1198,22 +1223,25 @@ def mixed_cell(cluster, table, rows, n, rep, payload_bytes=128, write_state=None
                     ns.append(elapsed)
                     retries += count
             else:
-                for _ in range(n):
+                for j in range(n):
                     k = rng.randrange(rows - 257)
                     res, elapsed = wire.timed_execute("q", encode_op_args(op, arity, k, 128, payload_bytes))
                     try:
                         wire.check(res, 2)
                         if wire.pq.PQntuples(res) != 128:
                             raise RuntimeError(f"{table}: mixed range must return 128 rows")
+                        if verify_reads and j % 32 == 0:
+                            verify_mixed_range(wire, res, table, k, payload_bytes, write_state, timed_suffixes)
+                            verified_reads += 1
                     finally:
                         wire.pq.PQclear(res)
                     ns.append(elapsed)
-            return t0, time.monotonic(), ns, retries, warm_retries
+            return t0, time.monotonic(), ns, retries, warm_retries, verified_reads
 
     ret = run_lanes(lane, clients)
     verify_updates(cluster, table, expected)
     w_ns = ret[0][2]
-    r_ns = [v for _, _, times, _, _ in ret[1:] for v in times]
+    r_ns = [v for lane_result in ret[1:] for v in lane_result[2]]
     wall = max(x[1] for x in ret) - min(x[0] for x in ret)
     rec = dict(
         op="mixed_rw", table=table, clients=clients, payload_bytes=payload_bytes, rep=rep, n=len(w_ns) + len(r_ns),
@@ -1223,6 +1251,8 @@ def mixed_cell(cluster, table, rows, n, rep, payload_bytes=128, write_state=None
         retries=ret[0][3], warmup_retries=ret[0][4],
         update_digest=digest, verified_updates=len(expected),
     )
+    if verify_reads:
+        rec["verified_reads"] = sum(lane_result[5] for lane_result in ret[1:])
     if table == "pgwire_t":
         rec["engine"] = "treedb_pgwire"
     emit(**rec)

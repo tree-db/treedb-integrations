@@ -8,7 +8,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from errno import EBADF
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from pg_support import Cluster, I64, PGError
 from run import (
-    Owner, UPDATE_OIDS, collect_write_evidence, execute_update, mixed_cell, plan_updates, qplan,
+    Owner, UPDATE_OIDS, collect_write_evidence, execute_update, make_blob, mixed_cell, plan_updates, qplan,
     read_child_address, run_lanes, verify_write_evidence,
 )
 
@@ -260,6 +260,54 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual((cell["read_p95_us"], cell["write_p99_us"]), (2.0, 4.0))
         with self.assertRaisesRegex(ValueError, "at least two clients"):
             mixed_cell(None, "heap_t", 301, 4, 0, write_state={}, clients=1)
+
+    def test_mixed_read_verification_checks_sampled_results_and_concurrent_payloads(self):
+        clients, rows, n = 3, 301, 33
+        prior = {125: ord("c")}
+        final = prior.copy()
+        plans, _, _ = plan_updates(final, rows, n, 0, clients, 128, mixed=True)
+        admitted = prior.copy()
+        admitted.update((I64.unpack(key)[0], payload[-1]) for key, payload in plans[0][0])
+        cluster = SimpleNamespace(connection=lambda: nullcontext(None))
+
+        def run(state, corrupt=None, *, verify_reads=True):
+            def bytes_at(_res, row, col):
+                if col == 0:
+                    value = I64.pack(row)
+                elif col == 1:
+                    value = I64.pack(row % 128)
+                else:
+                    value = make_blob(row)[:-1] + bytes([state.get(row, ord("a"))])
+                if corrupt is not None and (row, col) == corrupt[:2]:
+                    return corrupt[2]
+                return value
+
+            wire = SimpleNamespace(
+                pq=SimpleNamespace(PQntuples=lambda _: 128, PQclear=lambda _: None),
+                check=lambda *_: None, timed_execute=lambda *_: (0, 1000), bytes_at=bytes_at,
+            )
+            with patch("run.Binary", return_value=wire), patch("run.prep"), patch("run.verify_updates"), \
+                    patch("run.execute_update", return_value=(1000, 0)), patch("run.os.write"), \
+                    patch("run.os.read", return_value=b"G"), patch("run.random.Random") as rng, \
+                    patch("run.run_lanes", side_effect=lambda lane, count: [lane(i, 0, 1) for i in range(count)]), \
+                    redirect_stdout(io.StringIO()):
+                rng.return_value.randrange.return_value = 0
+                return mixed_cell(cluster, "heap_t", rows, n, 0, write_state=prior.copy(),
+                                  clients=clients, verify_reads=verify_reads)
+
+        for state in (admitted, final):
+            self.assertEqual(run(state)["verified_reads"], 4)
+        for error, corrupt in (
+            ("id", (6, 0, I64.pack(7))),
+            ("bucket", (7, 1, I64.pack(8))),
+            ("payload", (125, 2, make_blob(125))),
+            ("payload", (0, 2, make_blob(0))),
+            ("payload", (126, 2, make_blob(126)[:-1] + b"b")),
+            ("payload", (127, 2, b"z" + make_blob(127)[1:])),
+        ):
+            with self.subTest(error=error, row=corrupt[0]), self.assertRaisesRegex(RuntimeError, f"{error} mismatch"):
+                run(admitted, corrupt)
+        self.assertNotIn("verified_reads", run(admitted, (125, 2, b"corrupt"), verify_reads=False))
 
     def test_private_cluster_connection_limit(self):
         with tempfile.TemporaryDirectory() as temp, patch("pg_support.LibPQ"), \

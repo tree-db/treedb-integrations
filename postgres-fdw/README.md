@@ -27,6 +27,8 @@ For a direct three-way replay of PostgreSQL heap, FDW and TreeDB Embedded SQL, p
 
 In update and mixed cells, each writer binds a `BIGINT` key and `BYTEA` payload and changes the final payload byte. The replay verifies the exact last committed payload for every touched key after timing, checks rollback, and compares the write-input digests across arms. It records PostgreSQL's runtime durability settings and the TreeDB durability profiles, versions, source stamps, and separate warmup and timed retry counts. Use `command-wal-durable` for the durable comparison. Any supplied pgwire profile is recorded in the output.
 
+Call `mixed_cell(..., verify_reads=True)` to check every row of each reader's first timed range and every 32nd timed range thereafter. The checks compare ordered IDs, buckets, and payloads against the state at the start of timing and the planned concurrent writes. The `verified_reads` field counts checked range queries. The checks run after the individual query latency measurement and contribute to cell wall time.
+
 An invalid prefix or engine checkout fails before installing the extension. Setup errors, write verification errors, retry exhaustion, and cleanup failures return a nonzero status. Treat any JSONL from a failed run as partial. Replay removes its temporary builds and databases and stops its children on normal exit or handled failure. The extension files and captured logs remain in the private prefix and measurements directory, respectively. The crash and cancellation checks target only the run's own processes. The owner has 30 seconds to start and up to 180 seconds after an attributed crash to reopen the populated store and replay its WAL.
 
 - `src/` implements the shared TreeDB owner and native frame handling.

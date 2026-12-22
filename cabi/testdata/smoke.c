@@ -1,0 +1,58 @@
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "libtreedb.h"
+
+int main(int argc, char** argv) {
+    assert(argc == 2);
+    assert(treedb_abi_version() == 1);
+    const char* ver = treedb_engine_version();
+    assert(ver != NULL && strlen(ver) > 0);
+
+    char opts[1024];
+    snprintf(opts, sizeof(opts),
+             "{\"dir\":\"%s\",\"profile\":\"command_wal_durable\",\"sizing\":\"embedded\"}",
+             argv[1]);
+
+    uint64_t db = 0;
+    char* err = NULL;
+    assert(treedb_db_open(opts, &db, &err) == 0);
+    assert(db != 0 && err == NULL);
+
+    // Missing key returns ERR_NOT_FOUND (2)
+    uint8_t* val = NULL;
+    size_t val_len = 0;
+    int32_t rc = treedb_kv_get(db, (uint8_t*)"missing", 7, &val, &val_len, &err);
+    assert(rc == 2 && val == NULL && val_len == 0);
+    treedb_free_string(err);
+    err = NULL;
+
+    // Empty value returns OK (0) with val=NULL, val_len=0
+    assert(treedb_kv_set(db, (uint8_t*)"empty", 5, NULL, 0, &err) == 0);
+    assert(treedb_kv_get(db, (uint8_t*)"empty", 5, &val, &val_len, &err) == 0);
+    assert(val_len == 0);
+    treedb_free_bytes(val, val_len);
+
+    // Round-trip key/value + close + reopen
+    assert(treedb_kv_set(db, (uint8_t*)"hello", 5, (uint8_t*)"treedb", 6, &err) == 0);
+    assert(treedb_kv_get(db, (uint8_t*)"hello", 5, &val, &val_len, &err) == 0);
+    assert(val_len == 6 && memcmp(val, "treedb", 6) == 0);
+    treedb_free_bytes(val, val_len);
+
+    assert(treedb_db_checkpoint(db, &err) == 0);
+    assert(treedb_db_close(db, &err) == 0);
+
+    // Reopen
+    db = 0;
+    assert(treedb_db_open(opts, &db, &err) == 0);
+    assert(treedb_kv_get(db, (uint8_t*)"hello", 5, &val, &val_len, &err) == 0);
+    assert(val_len == 6 && memcmp(val, "treedb", 6) == 0);
+    treedb_free_bytes(val, val_len);
+    assert(treedb_db_close(db, &err) == 0);
+
+    printf("C smoke test PASSED (abi=%u, engine=%s)\n", treedb_abi_version(), ver);
+    return 0;
+}

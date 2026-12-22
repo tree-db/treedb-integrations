@@ -1,0 +1,6 @@
+dist/
+*.so
+*.dylib
+*.dll
+libtreedb.h
+smoke_bin

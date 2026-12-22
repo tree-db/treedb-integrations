@@ -1,0 +1,237 @@
+package main
+
+/*
+#include <stdint.h>
+#include <stdlib.h>
+*/
+import "C"
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+
+	treedb "treedb.dev"
+)
+
+const treedbEngineVersion = "v0.1.24"
+
+var engineVersionCStr = C.CString(treedbEngineVersion)
+
+func main() {}
+
+type openOptionsJSON struct {
+	Dir               string   `json:"dir"`
+	Profile           string   `json:"profile"`
+	Sizing            string   `json:"sizing"`
+	ReadOnly          bool     `json:"read_only"`
+	AllowCopyFromFile bool     `json:"allow_copy_from_file"`
+	CopyFromRoots     []string `json:"copy_from_roots"`
+}
+
+func openDBFromJSON(raw string) (*dbHandle, int32, error) {
+	var cfg openOptionsJSON
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return nil, statusErrInvalidArg, fmt.Errorf("treedb: invalid open options JSON: %w", err)
+	}
+	dir := strings.TrimSpace(cfg.Dir)
+	if dir == "" {
+		return nil, statusErrInvalidArg, errors.New("treedb: open option 'dir' is required")
+	}
+	if cfg.AllowCopyFromFile && len(cfg.CopyFromRoots) == 0 {
+		return nil, statusErrInvalidArg, errors.New("treedb: allow_copy_from_file requires non-empty copy_from_roots")
+	}
+
+	profRaw := strings.TrimSpace(cfg.Profile)
+	prof, ok := treedb.ParsePublicProfile(profRaw, treedb.ProfileCommandWALDurable)
+	if !ok {
+		return nil, statusErrInvalidArg, fmt.Errorf("treedb: unsupported public profile %q (expected command_wal_durable, command_wal_relaxed, or no_wal_fast)", cfg.Profile)
+	}
+
+	sizing := strings.ToLower(strings.TrimSpace(cfg.Sizing))
+	if sizing == "" {
+		sizing = "embedded"
+	}
+
+	var opts treedb.Options
+	switch sizing {
+	case "embedded":
+		opts = treedb.OptionsForEmbedded(prof, dir)
+		if !cfg.ReadOnly {
+			opts.MemtableWorkload = treedb.MemtableWorkloadSemantic
+			// Keep embedded COW memtable limits at the engine default rather than StandaloneCOWMemtableLimits (4 GiB).
+			opts.COWMemtableLimits = treedb.DefaultCOWMemtableLimits()
+		}
+	case "semantic":
+		opts = treedb.OptionsForSemantic(prof, dir)
+	default:
+		return nil, statusErrInvalidArg, fmt.Errorf("treedb: unsupported sizing preset %q (expected embedded or semantic)", cfg.Sizing)
+	}
+	opts.ReadOnly = cfg.ReadOnly
+
+	database, err := treedb.Open(opts)
+	if err != nil {
+		return nil, mapGoErr(err), err
+	}
+	return &dbHandle{
+		readOnly:          cfg.ReadOnly,
+		allowCopyFromFile: cfg.AllowCopyFromFile,
+		copyFromRoots:     append([]string(nil), cfg.CopyFromRoots...),
+		db:                database,
+	}, statusOK, nil
+}
+
+func (h *dbHandle) close() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return nil
+	}
+	h.closed = true
+	var sqlErr, mgrErr, dbErr error
+	if h.sqlDB != nil {
+		sqlErr = h.sqlDB.Close()
+		h.sqlDB = nil
+	}
+	if h.mgr != nil {
+		mgrErr = h.mgr.Close()
+		h.mgr = nil
+	}
+	if h.db != nil {
+		dbErr = h.db.Close()
+		h.db = nil
+	}
+	return errors.Join(sqlErr, mgrErr, dbErr)
+}
+
+func (h *dbHandle) getDBLocked() (*treedb.DB, error) {
+	if h.closed || h.db == nil {
+		return nil, treedb.ErrClosed
+	}
+	return h.db, nil
+}
+
+//export treedb_abi_version
+func treedb_abi_version() C.uint32_t {
+	return 1
+}
+
+//export treedb_engine_version
+func treedb_engine_version() *C.char {
+	return engineVersionCStr
+}
+
+//export treedb_db_open
+func treedb_db_open(optsJSON *C.char, outDB *C.uint64_t, outErr **C.char) C.int32_t {
+	if outDB != nil {
+		*outDB = 0
+	}
+	return C.int32_t(runExport(outErr, func() (int32, error) {
+		if optsJSON == nil || outDB == nil {
+			return statusErrInvalidArg, errors.New("treedb: opts_json and out_db are required")
+		}
+		h, code, err := openDBFromJSON(C.GoString(optsJSON))
+		if err != nil {
+			return code, err
+		}
+		*outDB = newHandle(h)
+		return statusOK, nil
+	}))
+}
+
+//export treedb_db_close
+func treedb_db_close(rawDB C.uint64_t, outErr **C.char) C.int32_t {
+	return C.int32_t(runExport(outErr, func() (int32, error) {
+		if rawDB == 0 {
+			return statusOK, nil
+		}
+		h, err := lookupHandle[*dbHandle](rawDB)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		closeErr := h.close()
+		deleteHandle(rawDB)
+		if closeErr != nil {
+			return mapGoErr(closeErr), closeErr
+		}
+		return statusOK, nil
+	}))
+}
+
+//export treedb_db_checkpoint
+func treedb_db_checkpoint(rawDB C.uint64_t, outErr **C.char) C.int32_t {
+	return C.int32_t(runExport(outErr, func() (int32, error) {
+		h, err := lookupHandle[*dbHandle](rawDB)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		db, err := h.getDBLocked()
+		if err != nil {
+			return statusErrClosed, err
+		}
+		if err := db.Checkpoint(); err != nil {
+			return mapGoErr(err), err
+		}
+		return statusOK, nil
+	}))
+}
+
+//export treedb_db_compact_storage
+func treedb_db_compact_storage(rawDB C.uint64_t, outStatsJSON **C.char, outErr **C.char) C.int32_t {
+	if outStatsJSON != nil {
+		*outStatsJSON = nil
+	}
+	return C.int32_t(runExport(outErr, func() (int32, error) {
+		h, err := lookupHandle[*dbHandle](rawDB)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		db, err := h.getDBLocked()
+		if err != nil {
+			return statusErrClosed, err
+		}
+		stats, err := db.CompactStorage(context.Background(), treedb.CompactStorageOptions{
+			Mode: treedb.CompactStorageFull,
+		})
+		if err != nil {
+			return mapGoErr(err), err
+		}
+		buf, err := json.Marshal(stats)
+		if err != nil {
+			return statusErrInternal, err
+		}
+		writeOutCString(string(buf), outStatsJSON)
+		return statusOK, nil
+	}))
+}
+
+//export treedb_db_stats_json
+func treedb_db_stats_json(rawDB C.uint64_t, outJSON **C.char, outErr **C.char) C.int32_t {
+	if outJSON != nil {
+		*outJSON = nil
+	}
+	return C.int32_t(runExport(outErr, func() (int32, error) {
+		h, err := lookupHandle[*dbHandle](rawDB)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		h.mu.RLock()
+		defer h.mu.RUnlock()
+		db, err := h.getDBLocked()
+		if err != nil {
+			return statusErrClosed, err
+		}
+		buf, err := json.Marshal(db.Stats())
+		if err != nil {
+			return statusErrInternal, err
+		}
+		writeOutCString(string(buf), outJSON)
+		return statusOK, nil
+	}))
+}

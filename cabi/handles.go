@@ -182,9 +182,9 @@ func lookupHandle[T any](raw C.uint64_t) (T, error) {
 		return zero, errors.New("treedb: null handle")
 	}
 	handleMu.RLock()
+	defer handleMu.RUnlock()
 	h, live := liveHandles[raw]
 	isClosed := closedHandles[raw]
-	handleMu.RUnlock()
 	if !live {
 		if isClosed {
 			return zero, treedb.ErrClosed

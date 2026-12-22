@@ -155,6 +155,48 @@ func encodeSQLCell(v any) any {
 	}
 }
 
+func stripLeadingSQLCommentsAndSpace(s string) string {
+	for {
+		s = strings.TrimLeft(s, " \t\r\n;")
+		if strings.HasPrefix(s, "--") {
+			if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+				s = s[idx+1:]
+				continue
+			}
+			return ""
+		}
+		if strings.HasPrefix(s, "/*") {
+			if idx := strings.Index(s[2:], "*/"); idx >= 0 {
+				s = s[idx+4:]
+				continue
+			}
+			return ""
+		}
+		return s
+	}
+}
+
+func isStandaloneTxControl(sqlText string) bool {
+	s := stripLeadingSQLCommentsAndSpace(sqlText)
+	if s == "" {
+		return false
+	}
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return false
+	}
+	first := strings.ToUpper(strings.TrimRight(fields[0], ";"))
+	switch first {
+	case "BEGIN", "COMMIT", "ROLLBACK", "END":
+		return true
+	case "START":
+		if len(fields) >= 2 && strings.ToUpper(strings.TrimRight(fields[1], ";")) == "TRANSACTION" {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *dbHandle) withSQLDB(fn func(*sql.DB) (int32, error)) (int32, error) {
 	h.mu.RLock()
 	if h.closed || h.db == nil {
@@ -194,6 +236,10 @@ func treedb_sql_exec_json(rawDB C.uint64_t, sqlText *C.char, paramsJSON *C.char,
 			}
 			return statusErrInvalidArg, err
 		}
+		query := C.GoString(sqlText)
+		if isStandaloneTxControl(query) {
+			return statusErrUnsupported, errors.New("treedb: standalone transaction control statements (BEGIN/COMMIT/ROLLBACK/START TRANSACTION) are unsupported on pooled C ABI calls in v1")
+		}
 		var paramsRaw string
 		if paramsJSON != nil {
 			paramsRaw = C.GoString(paramsJSON)
@@ -203,7 +249,7 @@ func treedb_sql_exec_json(rawDB C.uint64_t, sqlText *C.char, paramsJSON *C.char,
 			return statusErrInvalidArg, err
 		}
 		return h.withSQLDB(func(sqlDB *sql.DB) (int32, error) {
-			res, err := sqlDB.ExecContext(context.Background(), C.GoString(sqlText), params...)
+			res, err := sqlDB.ExecContext(context.Background(), query, params...)
 			if err != nil {
 				return statusErrSQL, err
 			}
@@ -237,6 +283,10 @@ func treedb_sql_query_json(rawDB C.uint64_t, sqlText *C.char, paramsJSON *C.char
 			}
 			return statusErrInvalidArg, err
 		}
+		query := C.GoString(sqlText)
+		if isStandaloneTxControl(query) {
+			return statusErrUnsupported, errors.New("treedb: standalone transaction control statements (BEGIN/COMMIT/ROLLBACK/START TRANSACTION) are unsupported on pooled C ABI calls in v1")
+		}
 		var paramsRaw string
 		if paramsJSON != nil {
 			paramsRaw = C.GoString(paramsJSON)
@@ -246,7 +296,7 @@ func treedb_sql_query_json(rawDB C.uint64_t, sqlText *C.char, paramsJSON *C.char
 			return statusErrInvalidArg, err
 		}
 		return h.withSQLDB(func(sqlDB *sql.DB) (int32, error) {
-			rows, err := sqlDB.QueryContext(context.Background(), C.GoString(sqlText), params...)
+			rows, err := sqlDB.QueryContext(context.Background(), query, params...)
 			if err != nil {
 				return statusErrSQL, err
 			}

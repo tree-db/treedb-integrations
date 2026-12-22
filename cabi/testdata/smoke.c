@@ -107,6 +107,17 @@ int main(int argc, char** argv) {
     treedb_free_string(err);
     err = NULL;
 
+    // Standalone transaction control returns ERR_UNSUPPORTED (5)
+    rc = treedb_sql_exec_json(
+        db,
+        (char*)"BEGIN",
+        (char*)"[]",
+        &json,
+        &err);
+    assert(rc == 5 && json == NULL && err != NULL);
+    treedb_free_string(err);
+    err = NULL;
+
     assert(treedb_db_close(db, &err) == 0);
 
     printf("C smoke test PASSED (abi=%u, engine=%s)\n", treedb_abi_version(), ver);

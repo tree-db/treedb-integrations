@@ -206,7 +206,11 @@ Exec:
 }
 ```
 
-Query (`bytes` cells encoded as `{"t": "bytes", "v": "<base64>"}` to avoid silent stringification loss; scalars preserve native JSON types):
+Query (`bytes` cells encoded as `{"t": "bytes", "v": "<base64>"}` to avoid silent stringification loss; non-finite floats encoded as `{"t": "float", "v": "NaN"|"Inf"|"-Inf"}`; scalars preserve native JSON types):
+
+> **v0.1.24 Driver Notes:**
+> - Column `type` is populated from `database/sql`'s `DatabaseTypeName()`; on `treedb.dev v0.1.24`, driver rows do not yet implement `driver.RowsColumnTypeDatabaseTypeName`, so `type` may be `""`.
+> - Each C ABI SQL call runs on the pooled `*sql.DB`. Standalone transaction control statements (`BEGIN`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `END`) are rejected with `TREEDB_ERR_UNSUPPORTED` rather than silently resetting on connection return.
 
 ```json
 {

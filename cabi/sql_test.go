@@ -41,6 +41,18 @@ func TestCABI_SQLParamQueryAndCopyFromRoot(t *testing.T) {
 		t.Fatal("expected error on unknown param tag")
 	}
 
+	// Standalone transaction control detection (pooled SQL calls must reject).
+	for _, stmt := range []string{"BEGIN", "  begin; ", "-- note\nSTART TRANSACTION", "/* c */ COMMIT", "ROLLBACK", "END;"} {
+		if !isStandaloneTxControl(stmt) {
+			t.Fatalf("isStandaloneTxControl(%q) = false, want true", stmt)
+		}
+	}
+	for _, stmt := range []string{"SELECT 1", "INSERT INTO t VALUES (1)", "SELECT 'BEGIN'"} {
+		if isStandaloneTxControl(stmt) {
+			t.Fatalf("isStandaloneTxControl(%q) = true, want false", stmt)
+		}
+	}
+
 	// Open with trusted COPY FROM root.
 	goodOpts, _ := json.Marshal(map[string]any{
 		"dir":                  dbDir,

@@ -52,15 +52,22 @@ def main() -> None:
         data_dir = tempfile.mkdtemp(prefix="fieldnotes-e2e-")
         owns_data_dir = True
 
-    def stop(proc: subprocess.Popen) -> None:
+    def stop(proc: subprocess.Popen, require_clean: bool = False) -> None:
         if proc.poll() is not None:
+            if require_clean:
+                raise RuntimeError(f"server exited before SIGTERM with code {proc.returncode}")
             return
         proc.send_signal(signal.SIGTERM)
         try:
-            proc.wait(timeout=8)
+            rc = proc.wait(timeout=8)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+            if require_clean:
+                raise RuntimeError("server did not exit within 8s after SIGTERM")
+            return
+        if require_clean and rc != 0:
+            raise RuntimeError(f"server exited with non-zero code {rc} after SIGTERM")
 
     def start() -> tuple[subprocess.Popen, str]:
         env = os.environ.copy()
@@ -226,7 +233,7 @@ def main() -> None:
             st, _ = rpc(base, "deleteNotebook", {"notebookId": nb2["id"]}, tok_a)
             check(21, "deleteNotebook nb2", st == 200, f"HTTP {st}")
         finally:
-            stop(proc)
+            stop(proc, require_clean=True)
 
         # Phase 2: restart persistence
         proc, base = start()
@@ -244,7 +251,7 @@ def main() -> None:
             st, me_a2 = rpc(base, "me", {}, tok_a, select="id,email")
             check(23, "restart auth me persisted", st == 200 and me_a2.get("email") == "alice@example.com", f"HTTP {st}")
         finally:
-            stop(proc)
+            stop(proc, require_clean=True)
 
         print("ALL 23/23 CHECKS PASSED")
     finally:

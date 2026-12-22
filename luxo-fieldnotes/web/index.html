@@ -183,7 +183,11 @@
       let data = null;
       try { data = text ? JSON.parse(text) : null; } catch { data = text; }
       addLog(api, select, res.status, ms);
-      if (!res.ok) throw new Error(data?.message || data?.error || text);
+      if (!res.ok) {
+        const err = new Error(data?.message || data?.error || text);
+        err.status = res.status;
+        throw err;
+      }
       return data?.data ?? data;
     }
 
@@ -192,10 +196,13 @@
     }
 
     let sessionGen = 0;
+    let refreshSeq = 0;
+    let noteTargetNbId = null;
 
     function resetSessionUI() {
       notebooks = [];
       selectedNbId = null;
+      noteTargetNbId = null;
       userEmail.textContent = '';
       userPill.style.display = 'none';
       document.getElementById('nbCount').textContent = '0';
@@ -211,6 +218,7 @@
 
     async function bootstrap() {
       const gen = ++sessionGen;
+      refreshSeq++;
       resetSessionUI();
       if (!token) {
         authView.style.display = 'block';
@@ -219,28 +227,41 @@
       }
       authView.style.display = 'none';
       appView.style.display = 'none';
+      let me;
       try {
-        const me = await call('me', {}, 'id,email');
-        if (gen !== sessionGen) return;
-        await refresh(gen);
-        if (gen !== sessionGen) return;
-        userEmail.textContent = me.email;
-        userPill.style.display = 'inline-flex';
-        appView.style.display = 'block';
+        me = await call('me', {}, 'id,email');
       } catch (e) {
         if (gen !== sessionGen) return;
-        token = '';
-        localStorage.removeItem('fn2_token');
-        bootstrap();
+        if (e.status === 401 || e.status === 403) {
+          token = '';
+          localStorage.removeItem('fn2_token');
+          bootstrap();
+          return;
+        }
+        authView.style.display = 'block';
+        showErr(e.message);
+        return;
+      }
+      if (gen !== sessionGen) return;
+      userEmail.textContent = me.email;
+      userPill.style.display = 'inline-flex';
+      appView.style.display = 'block';
+      try {
+        await refresh(gen);
+      } catch (e) {
+        if (gen !== sessionGen) return;
+        showErr(e.message);
       }
     }
 
     async function refresh(gen = sessionGen) {
+      const seq = ++refreshSeq;
       // Loads notebooks WITH nested notes relation via Luxo DataLoader (@by)
       const next = await call('listNotebooks', {}, 'id,name,color,notes{id,notebookId,title,body,done,pinned}');
-      if (gen !== sessionGen) return;
+      if (gen !== sessionGen || seq !== refreshSeq) return;
       notebooks = Array.isArray(next) ? next : [];
       if (selectedNbId !== null && !notebooks.some((n) => n.id === selectedNbId)) selectedNbId = null;
+      if (noteTargetNbId !== null && !notebooks.some((n) => n.id === noteTargetNbId)) noteTargetNbId = null;
       render();
     }
 
@@ -258,8 +279,17 @@
             <button type="button" class="btn-ghost btn-danger" data-del-nb="${nb.id}" title="Delete notebook">×</button>
           </div>`).join('');
 
-      document.getElementById('noteNb').innerHTML = notebooks.map((nb) => `<option value="${nb.id}">${esc(nb.name)}</option>`).join('');
-      if (selectedNbId !== null) document.getElementById('noteNb').value = String(selectedNbId);
+      const noteNbEl = document.getElementById('noteNb');
+      noteNbEl.innerHTML = notebooks.map((nb) => `<option value="${nb.id}">${esc(nb.name)}</option>`).join('');
+      if (noteTargetNbId !== null && notebooks.some((n) => n.id === noteTargetNbId)) {
+        noteNbEl.value = String(noteTargetNbId);
+      } else if (selectedNbId !== null && notebooks.some((n) => n.id === selectedNbId)) {
+        noteTargetNbId = selectedNbId;
+        noteNbEl.value = String(selectedNbId);
+      } else if (notebooks.length) {
+        noteTargetNbId = notebooks[0].id;
+        noteNbEl.value = String(noteTargetNbId);
+      }
 
       const shown = allNotes
         .filter((n) => selectedNbId === null || n.notebookId === selectedNbId)
@@ -355,7 +385,12 @@
       const btn = e.target.closest('[data-nb]');
       if (!btn) return;
       selectedNbId = btn.dataset.nb === 'all' ? null : Number(btn.dataset.nb);
+      if (selectedNbId !== null) noteTargetNbId = selectedNbId;
       render();
+    };
+
+    document.getElementById('noteNb').onchange = (e) => {
+      noteTargetNbId = e.target.value ? Number(e.target.value) : null;
     };
 
     document.getElementById('noteForm').onsubmit = async (e) => {

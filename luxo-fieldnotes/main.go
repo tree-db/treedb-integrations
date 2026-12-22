@@ -70,6 +70,12 @@ var schemaStatements = []string{
 }
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatalf("%v", err)
+	}
+}
+
+func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -217,25 +223,30 @@ func main() {
 	httpSrv := &http.Server{
 		Handler: mux,
 	}
-	shutdownDone := make(chan struct{})
+	shutdownErrCh := make(chan error, 1)
 	go func() {
-		defer close(shutdownDone)
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := httpSrv.Shutdown(shutCtx); err != nil {
-			log.Printf("http shutdown error: %v", err)
+		err := httpSrv.Shutdown(shutCtx)
+		if err != nil {
+			_ = httpSrv.Close()
 		}
+		shutdownErrCh <- err
 	}()
 
 	log.Printf("Fieldnotes v2 (single binary, embedded TreeDB + pgwire + Luxo) ready at http://%s", publicLn.Addr().String())
-	if err := httpSrv.Serve(publicLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	serveErr := httpSrv.Serve(publicLn)
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 		stop()
-		<-shutdownDone
-		log.Fatalf("http server: %v", err)
+		<-shutdownErrCh
+		return fmt.Errorf("http server: %w", serveErr)
 	}
 	// Wait for Shutdown() to finish draining in-flight requests before deferred DB/pgwire closes run.
-	<-shutdownDone
+	if shutErr := <-shutdownErrCh; shutErr != nil {
+		return fmt.Errorf("http shutdown: %w", shutErr)
+	}
+	return nil
 }
 
 func initSchema(ctx context.Context, db *sql.DB) error {

@@ -42,6 +42,9 @@ func decodeSQLParams(raw string) ([]any, error) {
 	if trimmed == "" || trimmed == "[]" {
 		return nil, nil
 	}
+	if !strings.HasPrefix(trimmed, "[") {
+		return nil, errors.New("treedb: invalid SQL params JSON: expected JSON array")
+	}
 	var items []sqlParamJSON
 	if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
 		return nil, fmt.Errorf("treedb: invalid SQL params JSON: %w", err)
@@ -155,7 +158,7 @@ func encodeSQLCell(v any) any {
 	}
 }
 
-func stripLeadingSQLCommentsAndSpace(s string) string {
+func nextSQLKeyword(s string) (kw, rest string) {
 	for {
 		s = strings.TrimLeft(s, " \t\r\n;")
 		if strings.HasPrefix(s, "--") {
@@ -163,36 +166,43 @@ func stripLeadingSQLCommentsAndSpace(s string) string {
 				s = s[idx+1:]
 				continue
 			}
-			return ""
+			return "", ""
 		}
 		if strings.HasPrefix(s, "/*") {
 			if idx := strings.Index(s[2:], "*/"); idx >= 0 {
 				s = s[idx+4:]
 				continue
 			}
-			return ""
+			return "", ""
 		}
-		return s
+		break
 	}
+	if s == "" {
+		return "", ""
+	}
+	end := 0
+	for end < len(s) {
+		ch := s[end]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' {
+			end++
+			continue
+		}
+		break
+	}
+	if end == 0 {
+		return "", s[1:]
+	}
+	return strings.ToUpper(s[:end]), s[end:]
 }
 
 func isStandaloneTxControl(sqlText string) bool {
-	s := stripLeadingSQLCommentsAndSpace(sqlText)
-	if s == "" {
-		return false
-	}
-	fields := strings.Fields(s)
-	if len(fields) == 0 {
-		return false
-	}
-	first := strings.ToUpper(strings.TrimRight(fields[0], ";"))
+	first, rest := nextSQLKeyword(sqlText)
 	switch first {
 	case "BEGIN", "COMMIT", "ROLLBACK", "END":
 		return true
 	case "START":
-		if len(fields) >= 2 && strings.ToUpper(strings.TrimRight(fields[1], ";")) == "TRANSACTION" {
-			return true
-		}
+		second, _ := nextSQLKeyword(rest)
+		return second == "TRANSACTION"
 	}
 	return false
 }

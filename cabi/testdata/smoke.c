@@ -96,6 +96,17 @@ int main(int argc, char** argv) {
     treedb_free_string(err);
     err = NULL;
 
+    // Top-level JSON null params returns ERR_INVALID_ARG (1)
+    rc = treedb_sql_query_json(
+        db,
+        (char*)"SELECT 1",
+        (char*)"null",
+        &json,
+        &err);
+    assert(rc == 1 && json == NULL && err != NULL);
+    treedb_free_string(err);
+    err = NULL;
+
     // Invalid SQL returns ERR_SQL (8)
     rc = treedb_sql_exec_json(
         db,

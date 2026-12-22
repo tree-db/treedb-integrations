@@ -40,9 +40,12 @@ func TestCABI_SQLParamQueryAndCopyFromRoot(t *testing.T) {
 	if _, err := decodeSQLParams(`[{"t":"bogus","v":1}]`); err == nil {
 		t.Fatal("expected error on unknown param tag")
 	}
+	if _, err := decodeSQLParams(`null`); err == nil {
+		t.Fatal("expected error on top-level JSON null params")
+	}
 
 	// Standalone transaction control detection (pooled SQL calls must reject).
-	for _, stmt := range []string{"BEGIN", "  begin; ", "-- note\nSTART TRANSACTION", "/* c */ COMMIT", "ROLLBACK", "END;"} {
+	for _, stmt := range []string{"BEGIN", "  begin; ", "BEGIN/*c*/", "BEGIN--c", "-- note\nSTART TRANSACTION", "START/*c*/TRANSACTION", "/* c */ COMMIT", "ROLLBACK", "END;"} {
 		if !isStandaloneTxControl(stmt) {
 			t.Fatalf("isStandaloneTxControl(%q) = false, want true", stmt)
 		}

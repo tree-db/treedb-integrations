@@ -76,15 +76,28 @@ fn py_to_sql_param(obj: &Bound<'_, PyAny>) -> PyResult<SqlParam> {
         Ok(SqlParam::Null)
     } else if let Ok(b) = obj.extract::<bool>() {
         Ok(SqlParam::Bool(b))
-    } else if let Ok(i) = obj.extract::<i64>() {
+    } else if obj.is_instance_of::<pyo3::types::PyInt>() {
+        let i = obj.extract::<i64>().map_err(|_| {
+            InvalidArgumentError::new_err("SQL integer parameter is outside signed 64-bit range")
+        })?;
         Ok(SqlParam::Int64(i))
     } else if let Ok(f) = obj.extract::<f64>() {
+        if !f.is_finite() {
+            return Err(InvalidArgumentError::new_err(
+                "SQL float parameter must be finite",
+            ));
+        }
         Ok(SqlParam::Float64(f))
     } else if let Ok(s) = obj.extract::<String>() {
         Ok(SqlParam::String(s))
     } else if let Ok(b) = obj.downcast::<PyBytes>() {
         Ok(SqlParam::Bytes(b.as_bytes().to_vec()))
     } else if let Ok(v) = obj.extract::<Vec<f32>>() {
+        if v.iter().any(|x| !x.is_finite()) {
+            return Err(InvalidArgumentError::new_err(
+                "SQL vec_f32 parameter elements must be finite",
+            ));
+        }
         Ok(SqlParam::VecF32(v))
     } else {
         Err(InvalidArgumentError::new_err(format!(
@@ -174,12 +187,20 @@ pub struct WriteBatch {
 
 #[pymethods]
 impl WriteBatch {
-    fn set(&mut self, key: Vec<u8>, value: Vec<u8>) {
+    fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> PyResult<()> {
+        if self.committed {
+            return Err(ClosedError::new_err("batch already written or closed"));
+        }
         self.ops.push(BatchOp::Set(key, value));
+        Ok(())
     }
 
-    fn delete(&mut self, key: Vec<u8>) {
+    fn delete(&mut self, key: Vec<u8>) -> PyResult<()> {
+        if self.committed {
+            return Err(ClosedError::new_err("batch already written or closed"));
+        }
         self.ops.push(BatchOp::Delete(key));
+        Ok(())
     }
 
     #[pyo3(signature = (sync = false))]
@@ -217,7 +238,10 @@ impl WriteBatch {
         _exc_val: Option<PyObject>,
         _tb: Option<PyObject>,
     ) -> PyResult<bool> {
-        if exc_type.is_none() && !self.committed && !self.ops.is_empty() {
+        if exc_type.is_some() {
+            self.ops.clear();
+            self.committed = true;
+        } else if !self.committed && !self.ops.is_empty() {
             self.write(py, false)?;
         }
         Ok(false)
@@ -514,9 +538,12 @@ impl Database {
     ) -> PyResult<QueryResult> {
         let mut decoded_params = Vec::new();
         if let Some(seq) = params {
-            if seq.is_instance_of::<pyo3::types::PyString>() || seq.is_instance_of::<PyBytes>() {
+            if seq.is_instance_of::<pyo3::types::PyString>()
+                || seq.is_instance_of::<PyBytes>()
+                || seq.is_instance_of::<pyo3::types::PyDict>()
+            {
                 return Err(InvalidArgumentError::new_err(
-                    "SQL params must be a sequence of values (e.g. list or tuple), not str/bytes",
+                    "SQL params must be a positional sequence (e.g. list or tuple), not str/bytes/dict",
                 ));
             }
             for item in seq.try_iter()? {

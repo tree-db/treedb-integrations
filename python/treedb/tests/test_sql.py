@@ -28,6 +28,16 @@ def test_sql_param_and_copy_root_denial(tmp_path):
         res3 = db.execute("/* report */ SELECT _id FROM events WHERE svc = $1", ("api",))
         assert res3.fetchall() == [("e1",)]
 
+        # Reject dict params, out-of-range ints, and non-finite floats/vectors.
+        with pytest.raises(treedb.InvalidArgumentError):
+            db.execute("SELECT $1", {"id": "e1"})
+        with pytest.raises(treedb.InvalidArgumentError):
+            db.execute("SELECT $1", [2**63 + 1])
+        with pytest.raises(treedb.InvalidArgumentError):
+            db.execute("SELECT $1", [float("nan")])
+        with pytest.raises(treedb.InvalidArgumentError):
+            db.execute("SELECT $1", [[1.0, float("inf")]])
+
         outside = untrusted / "bad.jsonl"
         outside.write_text('{"_id":"bad","ts":1,"svc":"x"}\n')
         with pytest.raises(treedb.SQLError):

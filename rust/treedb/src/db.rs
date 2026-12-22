@@ -23,6 +23,7 @@ pub enum Profile {
 pub enum Sizing {
     Embedded,
     Semantic,
+    Columnar,
 }
 
 #[derive(Debug, Clone)]

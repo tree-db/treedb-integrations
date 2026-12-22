@@ -276,7 +276,7 @@ func isStandaloneTxControl(sqlText string) bool {
 
 func (h *dbHandle) withSQLDB(fn func(*sql.DB) (int32, error)) (int32, error) {
 	h.mu.RLock()
-	if h.closed || h.db == nil {
+	if h.closed || (h.db == nil && h.backend == nil) {
 		h.mu.RUnlock()
 		return statusErrClosed, errors.New("treedb: database is closed")
 	}
@@ -291,7 +291,7 @@ func (h *dbHandle) withSQLDB(fn func(*sql.DB) (int32, error)) (int32, error) {
 	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	if h.closed || h.db == nil || h.sqlDB == nil {
+	if h.closed || (h.db == nil && h.backend == nil) || h.sqlDB == nil {
 		return statusErrClosed, errors.New("treedb: database is closed")
 	}
 	return fn(h.sqlDB)

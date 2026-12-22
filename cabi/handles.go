@@ -13,9 +13,10 @@ import (
 	"strings"
 	"sync"
 
+	stdsql "database/sql"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
-	stdsql "database/sql"
+	backenddb "treedb.dev/engine/db"
 )
 
 const (
@@ -136,6 +137,8 @@ type dbHandle struct {
 	allowCopyFromFile bool
 	copyFromRoots     []string
 	db                *treedb.DB
+	backend           *backenddb.DB
+	closeBackend      func() error
 	// Reserved for C3/C4 lazy semantic & SQL ownership.
 	mgr   *collections.CollectionManager
 	sqlDB *stdsql.DB

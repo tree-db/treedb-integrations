@@ -29,7 +29,7 @@ func treedb_kv_get(rawDB C.uint64_t, key *C.uint8_t, keyLen C.size_t, outVal **C
 		defer h.mu.RUnlock()
 		db, err := h.getDBLocked()
 		if err != nil {
-			return statusErrClosed, err
+			return mapGoErr(err), err
 		}
 		k, err := cBytesSlice(key, keyLen)
 		if err != nil {
@@ -62,7 +62,7 @@ func treedb_kv_has(rawDB C.uint64_t, key *C.uint8_t, keyLen C.size_t, outExists 
 		defer h.mu.RUnlock()
 		db, err := h.getDBLocked()
 		if err != nil {
-			return statusErrClosed, err
+			return mapGoErr(err), err
 		}
 		k, err := cBytesSlice(key, keyLen)
 		if err != nil {
@@ -90,7 +90,7 @@ func treedb_kv_set(rawDB C.uint64_t, key *C.uint8_t, keyLen C.size_t, val *C.uin
 		defer h.mu.RUnlock()
 		db, err := h.getDBLocked()
 		if err != nil {
-			return statusErrClosed, err
+			return mapGoErr(err), err
 		}
 		k, err := cBytesSlice(key, keyLen)
 		if err != nil {
@@ -118,7 +118,7 @@ func treedb_kv_set_sync(rawDB C.uint64_t, key *C.uint8_t, keyLen C.size_t, val *
 		defer h.mu.RUnlock()
 		db, err := h.getDBLocked()
 		if err != nil {
-			return statusErrClosed, err
+			return mapGoErr(err), err
 		}
 		k, err := cBytesSlice(key, keyLen)
 		if err != nil {
@@ -146,7 +146,7 @@ func treedb_kv_delete(rawDB C.uint64_t, key *C.uint8_t, keyLen C.size_t, outErr 
 		defer h.mu.RUnlock()
 		db, err := h.getDBLocked()
 		if err != nil {
-			return statusErrClosed, err
+			return mapGoErr(err), err
 		}
 		k, err := cBytesSlice(key, keyLen)
 		if err != nil {
@@ -170,7 +170,7 @@ func treedb_kv_delete_sync(rawDB C.uint64_t, key *C.uint8_t, keyLen C.size_t, ou
 		defer h.mu.RUnlock()
 		db, err := h.getDBLocked()
 		if err != nil {
-			return statusErrClosed, err
+			return mapGoErr(err), err
 		}
 		k, err := cBytesSlice(key, keyLen)
 		if err != nil {
@@ -202,7 +202,7 @@ func treedb_batch_new(rawDB C.uint64_t, outBatch *C.uint64_t, outErr **C.char) C
 		defer h.mu.RUnlock()
 		db, err := h.getDBLocked()
 		if err != nil {
-			return statusErrClosed, err
+			return mapGoErr(err), err
 		}
 		b := db.NewBatch()
 		*outBatch = newHandle(&batchHandle{parent: h, batch: b})
@@ -228,7 +228,7 @@ func treedb_batch_set(rawBatch C.uint64_t, key *C.uint8_t, keyLen C.size_t, val 
 		bh.parent.mu.RLock()
 		defer bh.parent.mu.RUnlock()
 		if _, err := bh.parent.getDBLocked(); err != nil {
-			return statusErrClosed, err
+			return mapGoErr(err), err
 		}
 		k, err := cBytesSlice(key, keyLen)
 		if err != nil {
@@ -263,7 +263,7 @@ func treedb_batch_delete(rawBatch C.uint64_t, key *C.uint8_t, keyLen C.size_t, o
 		bh.parent.mu.RLock()
 		defer bh.parent.mu.RUnlock()
 		if _, err := bh.parent.getDBLocked(); err != nil {
-			return statusErrClosed, err
+			return mapGoErr(err), err
 		}
 		k, err := cBytesSlice(key, keyLen)
 		if err != nil {
@@ -294,7 +294,7 @@ func treedb_batch_write(rawBatch C.uint64_t, outErr **C.char) C.int32_t {
 		bh.parent.mu.RLock()
 		defer bh.parent.mu.RUnlock()
 		if _, err := bh.parent.getDBLocked(); err != nil {
-			return statusErrClosed, err
+			return mapGoErr(err), err
 		}
 		if err := bh.batch.Write(); err != nil {
 			return mapGoErr(err), err
@@ -321,7 +321,7 @@ func treedb_batch_write_sync(rawBatch C.uint64_t, outErr **C.char) C.int32_t {
 		bh.parent.mu.RLock()
 		defer bh.parent.mu.RUnlock()
 		if _, err := bh.parent.getDBLocked(); err != nil {
-			return statusErrClosed, err
+			return mapGoErr(err), err
 		}
 		if err := bh.batch.WriteSync(); err != nil {
 			return mapGoErr(err), err
@@ -380,7 +380,7 @@ func treedb_iter_new(rawDB C.uint64_t, start *C.uint8_t, startLen C.size_t, end 
 		defer h.mu.RUnlock()
 		db, err := h.getDBLocked()
 		if err != nil {
-			return statusErrClosed, err
+			return mapGoErr(err), err
 		}
 		s, err := cBytesSlice(start, startLen)
 		if err != nil {
@@ -425,7 +425,7 @@ func treedb_iter_valid(rawIter C.uint64_t, outValid *C.uint8_t, outErr **C.char)
 		ih.parent.mu.RLock()
 		defer ih.parent.mu.RUnlock()
 		if _, err := ih.parent.getDBLocked(); err != nil {
-			return statusErrClosed, err
+			return mapGoErr(err), err
 		}
 		if outValid != nil && ih.iter.Valid() {
 			*outValid = 1
@@ -452,7 +452,7 @@ func treedb_iter_next(rawIter C.uint64_t, outErr **C.char) C.int32_t {
 		ih.parent.mu.RLock()
 		defer ih.parent.mu.RUnlock()
 		if _, err := ih.parent.getDBLocked(); err != nil {
-			return statusErrClosed, err
+			return mapGoErr(err), err
 		}
 		ih.iter.Next()
 		return statusOK, nil
@@ -577,7 +577,7 @@ func treedb_snapshot_acquire(rawDB C.uint64_t, outSnap *C.uint64_t, outErr **C.c
 		defer h.mu.RUnlock()
 		db, err := h.getDBLocked()
 		if err != nil {
-			return statusErrClosed, err
+			return mapGoErr(err), err
 		}
 		snap := db.AcquireSnapshot()
 		if snap == nil {
@@ -612,7 +612,7 @@ func treedb_snapshot_get(rawSnap C.uint64_t, key *C.uint8_t, keyLen C.size_t, ou
 		sh.parent.mu.RLock()
 		defer sh.parent.mu.RUnlock()
 		if _, err := sh.parent.getDBLocked(); err != nil {
-			return statusErrClosed, err
+			return mapGoErr(err), err
 		}
 		k, err := cBytesSlice(key, keyLen)
 		if err != nil {

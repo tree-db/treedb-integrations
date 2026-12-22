@@ -145,6 +145,9 @@ func treedb_collection_close(rawCol C.uint64_t, outErr **C.char) C.int32_t {
 		}
 		ch, err := lookupHandle[*collectionHandle](rawCol)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusOK, nil
+			}
 			return statusErrInvalidArg, err
 		}
 		ch.mu.Lock()

@@ -181,11 +181,15 @@ func treedb_collection_column_store_compact(rawCol C.uint64_t, optsJSON *C.char,
 		}
 		ch.mu.Lock()
 		defer ch.mu.Unlock()
-		col, err := ch.activeCol()
-		if err != nil {
-			return statusErrClosed, err
+		if ch.closed || ch.col == nil || ch.parent == nil {
+			return statusErrClosed, treedb.ErrClosed
 		}
-		out, err := compactColumnStore(context.Background(), col, opts, runAssetGC)
+		ch.parent.mu.RLock()
+		defer ch.parent.mu.RUnlock()
+		if ch.parent.closed || ch.parent.mgr == nil {
+			return statusErrClosed, treedb.ErrClosed
+		}
+		out, err := compactColumnStore(context.Background(), ch.col, opts, runAssetGC)
 		if err != nil {
 			if out.Compacted || out.NewGeneration > out.PreviousGeneration || out.RowsCompacted > 0 {
 				if buf, merr := json.Marshal(out); merr == nil {

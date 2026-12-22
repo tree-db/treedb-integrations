@@ -180,6 +180,14 @@ impl<'db> Collection<'db> {
             treedb_collection_column_store_compact(self.handle, c_json.as_ptr(), &mut out, &mut err)
         };
         let guard = OwnedCString::from_raw(out);
+        if rc != TREEDB_OK {
+            let mut e = check_status(rc, err).unwrap_err();
+            let raw = guard.into_string();
+            if !raw.is_empty() {
+                e.partial_compact_json = Some(raw);
+            }
+            return Err(e);
+        }
         check_status(rc, err)?;
         Ok(guard.into_string())
     }

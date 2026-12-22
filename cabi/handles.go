@@ -160,11 +160,28 @@ type snapshotHandle struct {
 	snap   treedb.Snapshot
 }
 
+const maxClosedHandles = 4096
+
 var (
 	handleMu      sync.RWMutex
 	closedHandles = make(map[C.uint64_t]bool)
+	closedOrder   = make([]C.uint64_t, 0, maxClosedHandles)
 	liveHandles   = make(map[C.uint64_t]cgo.Handle)
 )
+
+func recordClosedHandleLocked(id C.uint64_t) {
+	if closedHandles[id] {
+		return
+	}
+	if len(closedOrder) >= maxClosedHandles {
+		oldest := closedOrder[0]
+		closedOrder[0] = 0
+		closedOrder = closedOrder[1:]
+		delete(closedHandles, oldest)
+	}
+	closedHandles[id] = true
+	closedOrder = append(closedOrder, id)
+}
 
 func newHandle(v any) C.uint64_t {
 	h := cgo.NewHandle(v)
@@ -207,7 +224,7 @@ func deleteHandle(raw C.uint64_t) {
 	h, live := liveHandles[raw]
 	if live {
 		delete(liveHandles, raw)
-		closedHandles[raw] = true
+		recordClosedHandleLocked(raw)
 	}
 	handleMu.Unlock()
 	if live {

@@ -149,6 +149,9 @@ func treedb_db_close(rawDB C.uint64_t, outErr **C.char) C.int32_t {
 		}
 		h, err := lookupHandle[*dbHandle](rawDB)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusOK, nil
+			}
 			return statusErrInvalidArg, err
 		}
 		closeErr := h.close()
@@ -165,6 +168,9 @@ func treedb_db_checkpoint(rawDB C.uint64_t, outErr **C.char) C.int32_t {
 	return C.int32_t(runExport(outErr, func() (int32, error) {
 		h, err := lookupHandle[*dbHandle](rawDB)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		h.mu.RLock()
@@ -188,6 +194,9 @@ func treedb_db_compact_storage(rawDB C.uint64_t, outStatsJSON **C.char, outErr *
 	return C.int32_t(runExport(outErr, func() (int32, error) {
 		h, err := lookupHandle[*dbHandle](rawDB)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		h.mu.RLock()
@@ -219,6 +228,9 @@ func treedb_db_stats_json(rawDB C.uint64_t, outJSON **C.char, outErr **C.char) C
 	return C.int32_t(runExport(outErr, func() (int32, error) {
 		h, err := lookupHandle[*dbHandle](rawDB)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		h.mu.RLock()

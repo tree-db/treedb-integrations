@@ -160,8 +160,20 @@ type snapshotHandle struct {
 	snap   treedb.Snapshot
 }
 
+var (
+	handleMu      sync.RWMutex
+	closedHandles = make(map[C.uint64_t]bool)
+	liveHandles   = make(map[C.uint64_t]cgo.Handle)
+)
+
 func newHandle(v any) C.uint64_t {
-	return C.uint64_t(cgo.NewHandle(v))
+	h := cgo.NewHandle(v)
+	id := C.uint64_t(h)
+	handleMu.Lock()
+	liveHandles[id] = h
+	delete(closedHandles, id)
+	handleMu.Unlock()
+	return id
 }
 
 func lookupHandle[T any](raw C.uint64_t) (T, error) {
@@ -169,7 +181,17 @@ func lookupHandle[T any](raw C.uint64_t) (T, error) {
 	if raw == 0 {
 		return zero, errors.New("treedb: null handle")
 	}
-	val := cgo.Handle(raw).Value()
+	handleMu.RLock()
+	h, live := liveHandles[raw]
+	isClosed := closedHandles[raw]
+	handleMu.RUnlock()
+	if !live {
+		if isClosed {
+			return zero, treedb.ErrClosed
+		}
+		return zero, errors.New("treedb: invalid handle")
+	}
+	val := h.Value()
 	typed, ok := val.(T)
 	if !ok {
 		return zero, fmt.Errorf("treedb: invalid handle type %T", val)
@@ -178,7 +200,17 @@ func lookupHandle[T any](raw C.uint64_t) (T, error) {
 }
 
 func deleteHandle(raw C.uint64_t) {
-	if raw != 0 {
-		cgo.Handle(raw).Delete()
+	if raw == 0 {
+		return
+	}
+	handleMu.Lock()
+	h, live := liveHandles[raw]
+	if live {
+		delete(liveHandles, raw)
+		closedHandles[raw] = true
+	}
+	handleMu.Unlock()
+	if live {
+		h.Delete()
 	}
 }

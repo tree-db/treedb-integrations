@@ -183,12 +183,20 @@ func treedb_batch_set(rawBatch C.uint64_t, key *C.uint8_t, keyLen C.size_t, val 
 	return C.int32_t(runExport(outErr, func() (int32, error) {
 		bh, err := lookupHandle[*batchHandle](rawBatch)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		bh.mu.Lock()
 		defer bh.mu.Unlock()
 		if bh.closed || bh.batch == nil {
 			return statusErrClosed, treedb.ErrClosed
+		}
+		bh.parent.mu.RLock()
+		defer bh.parent.mu.RUnlock()
+		if _, err := bh.parent.getDBLocked(); err != nil {
+			return statusErrClosed, err
 		}
 		if err := bh.batch.Set(cBytesSlice(key, keyLen), cBytesSlice(val, valLen)); err != nil {
 			return mapGoErr(err), err
@@ -202,12 +210,20 @@ func treedb_batch_delete(rawBatch C.uint64_t, key *C.uint8_t, keyLen C.size_t, o
 	return C.int32_t(runExport(outErr, func() (int32, error) {
 		bh, err := lookupHandle[*batchHandle](rawBatch)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		bh.mu.Lock()
 		defer bh.mu.Unlock()
 		if bh.closed || bh.batch == nil {
 			return statusErrClosed, treedb.ErrClosed
+		}
+		bh.parent.mu.RLock()
+		defer bh.parent.mu.RUnlock()
+		if _, err := bh.parent.getDBLocked(); err != nil {
+			return statusErrClosed, err
 		}
 		if err := bh.batch.Delete(cBytesSlice(key, keyLen)); err != nil {
 			return mapGoErr(err), err
@@ -221,6 +237,9 @@ func treedb_batch_write(rawBatch C.uint64_t, outErr **C.char) C.int32_t {
 	return C.int32_t(runExport(outErr, func() (int32, error) {
 		bh, err := lookupHandle[*batchHandle](rawBatch)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		bh.mu.Lock()
@@ -245,6 +264,9 @@ func treedb_batch_write_sync(rawBatch C.uint64_t, outErr **C.char) C.int32_t {
 	return C.int32_t(runExport(outErr, func() (int32, error) {
 		bh, err := lookupHandle[*batchHandle](rawBatch)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		bh.mu.Lock()
@@ -272,6 +294,9 @@ func treedb_batch_close(rawBatch C.uint64_t, outErr **C.char) C.int32_t {
 		}
 		bh, err := lookupHandle[*batchHandle](rawBatch)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusOK, nil
+			}
 			return statusErrInvalidArg, err
 		}
 		bh.mu.Lock()
@@ -337,12 +362,20 @@ func treedb_iter_valid(rawIter C.uint64_t, outValid *C.uint8_t, outErr **C.char)
 	return C.int32_t(runExport(outErr, func() (int32, error) {
 		ih, err := lookupHandle[*iterHandle](rawIter)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		ih.mu.Lock()
 		defer ih.mu.Unlock()
 		if ih.closed || ih.iter == nil {
 			return statusErrClosed, treedb.ErrClosed
+		}
+		ih.parent.mu.RLock()
+		defer ih.parent.mu.RUnlock()
+		if _, err := ih.parent.getDBLocked(); err != nil {
+			return statusErrClosed, err
 		}
 		if outValid != nil && ih.iter.Valid() {
 			*outValid = 1
@@ -356,12 +389,20 @@ func treedb_iter_next(rawIter C.uint64_t, outErr **C.char) C.int32_t {
 	return C.int32_t(runExport(outErr, func() (int32, error) {
 		ih, err := lookupHandle[*iterHandle](rawIter)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		ih.mu.Lock()
 		defer ih.mu.Unlock()
 		if ih.closed || ih.iter == nil {
 			return statusErrClosed, treedb.ErrClosed
+		}
+		ih.parent.mu.RLock()
+		defer ih.parent.mu.RUnlock()
+		if _, err := ih.parent.getDBLocked(); err != nil {
+			return statusErrClosed, err
 		}
 		ih.iter.Next()
 		return statusOK, nil
@@ -373,6 +414,9 @@ func treedb_iter_key(rawIter C.uint64_t, outKey **C.uint8_t, outKeyLen *C.size_t
 	return C.int32_t(runExport(outErr, func() (int32, error) {
 		ih, err := lookupHandle[*iterHandle](rawIter)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		ih.mu.Lock()
@@ -393,6 +437,9 @@ func treedb_iter_value(rawIter C.uint64_t, outVal **C.uint8_t, outValLen *C.size
 	return C.int32_t(runExport(outErr, func() (int32, error) {
 		ih, err := lookupHandle[*iterHandle](rawIter)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		ih.mu.Lock()
@@ -413,6 +460,9 @@ func treedb_iter_error(rawIter C.uint64_t, outErr **C.char) C.int32_t {
 	return C.int32_t(runExport(outErr, func() (int32, error) {
 		ih, err := lookupHandle[*iterHandle](rawIter)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		ih.mu.Lock()
@@ -435,6 +485,9 @@ func treedb_iter_close(rawIter C.uint64_t, outErr **C.char) C.int32_t {
 		}
 		ih, err := lookupHandle[*iterHandle](rawIter)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusOK, nil
+			}
 			return statusErrInvalidArg, err
 		}
 		ih.mu.Lock()
@@ -496,12 +549,20 @@ func treedb_snapshot_get(rawSnap C.uint64_t, key *C.uint8_t, keyLen C.size_t, ou
 	return C.int32_t(runExport(outErr, func() (int32, error) {
 		sh, err := lookupHandle[*snapshotHandle](rawSnap)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		sh.mu.Lock()
 		defer sh.mu.Unlock()
 		if sh.closed || sh.snap == nil {
 			return statusErrClosed, treedb.ErrClosed
+		}
+		sh.parent.mu.RLock()
+		defer sh.parent.mu.RUnlock()
+		if _, err := sh.parent.getDBLocked(); err != nil {
+			return statusErrClosed, err
 		}
 		val, err := sh.snap.Get(cBytesSlice(key, keyLen))
 		if err != nil {
@@ -526,6 +587,9 @@ func treedb_snapshot_iter_new(rawSnap C.uint64_t, start *C.uint8_t, startLen C.s
 		}
 		sh, err := lookupHandle[*snapshotHandle](rawSnap)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		sh.mu.Lock()
@@ -557,6 +621,9 @@ func treedb_snapshot_close(rawSnap C.uint64_t, outErr **C.char) C.int32_t {
 		}
 		sh, err := lookupHandle[*snapshotHandle](rawSnap)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusOK, nil
+			}
 			return statusErrInvalidArg, err
 		}
 		sh.mu.Lock()

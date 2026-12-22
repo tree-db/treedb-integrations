@@ -156,6 +156,17 @@ func encodeSQLCell(v any) any {
 }
 
 func (h *dbHandle) withSQLDB(fn func(*sql.DB) (int32, error)) (int32, error) {
+	h.mu.RLock()
+	if h.closed || h.db == nil {
+		h.mu.RUnlock()
+		return statusErrClosed, errors.New("treedb: database is closed")
+	}
+	if sqlDB := h.sqlDB; sqlDB != nil {
+		defer h.mu.RUnlock()
+		return fn(sqlDB)
+	}
+	h.mu.RUnlock()
+
 	if _, code, err := h.ensureSQLDB(); err != nil {
 		return code, err
 	}

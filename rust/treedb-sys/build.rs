@@ -37,6 +37,7 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=dylib=treedb");
+    println!("cargo:lib_dir={}", lib_dir.display());
 
     let no_rpath = env::var("TREEDB_NO_RPATH")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))

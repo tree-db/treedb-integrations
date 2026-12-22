@@ -86,11 +86,25 @@ struct QueryResultWire {
     rows: Vec<Vec<Value>>,
 }
 
-fn decode_value(v: Value) -> Result<SqlValue> {
+fn is_float_sql_type(col_type: &str) -> bool {
+    let t = col_type.to_ascii_uppercase();
+    t.contains("DOUBLE")
+        || t.contains("FLOAT")
+        || t.contains("REAL")
+        || t.contains("DECIMAL")
+        || t.contains("NUMERIC")
+}
+
+fn decode_value(v: Value, col_type: &str) -> Result<SqlValue> {
     match v {
         Value::Null => Ok(SqlValue::Null),
         Value::Bool(b) => Ok(SqlValue::Bool(b)),
         Value::Number(n) => {
+            if is_float_sql_type(col_type) {
+                if let Some(f) = n.as_f64() {
+                    return Ok(SqlValue::Float64(f));
+                }
+            }
             if let Some(i) = n.as_i64() {
                 Ok(SqlValue::Int64(i))
             } else if let Some(f) = n.as_f64() {
@@ -158,8 +172,13 @@ impl Database {
         let mut rows = Vec::with_capacity(wire.rows.len());
         for r in wire.rows {
             let mut decoded = Vec::with_capacity(r.len());
-            for cell in r {
-                decoded.push(decode_value(cell)?);
+            for (idx, cell) in r.into_iter().enumerate() {
+                let col_type = wire
+                    .columns
+                    .get(idx)
+                    .map(|c| c.col_type.as_str())
+                    .unwrap_or("");
+                decoded.push(decode_value(cell, col_type)?);
             }
             rows.push(decoded);
         }

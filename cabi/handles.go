@@ -134,6 +134,9 @@ type dbHandle struct {
 	mu                sync.RWMutex
 	closed            bool
 	readOnly          bool
+	columnar          bool
+	maxScanDocs       int64
+	maxMemoryBytes    int64
 	allowCopyFromFile bool
 	copyFromRoots     []string
 	db                *treedb.DB

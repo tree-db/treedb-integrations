@@ -295,16 +295,21 @@
 
     document.getElementById('authForm').onsubmit = async (e) => {
       e.preventDefault();
+      const gen = ++sessionGen;
       showErr('');
       try {
         const res = await call(registerMode ? 'registerAccount' : 'signIn', {
           email: document.getElementById('emailInput').value.trim(),
           password: document.getElementById('pwInput').value,
         }, 'token,account{id,email}');
+        if (gen !== sessionGen) return;
         token = res.token;
         localStorage.setItem('fn2_token', token);
         await bootstrap();
-      } catch (err) { showErr(err.message); }
+      } catch (err) {
+        if (gen !== sessionGen) return;
+        showErr(err.message);
+      }
     };
 
     document.getElementById('signOutBtn').onclick = () => {
@@ -315,24 +320,36 @@
 
     document.getElementById('nbForm').onsubmit = async (e) => {
       e.preventDefault();
+      const gen = sessionGen;
       showErr('');
       try {
         const nb = await call('createNotebook', {
           name: document.getElementById('nbName').value.trim(),
           color: document.getElementById('nbColor').value,
         }, 'id,name,color');
+        if (gen !== sessionGen) return;
         document.getElementById('nbName').value = '';
         selectedNbId = nb.id;
-        await refresh();
-      } catch (err) { showErr(err.message); }
+        await refresh(gen);
+      } catch (err) {
+        if (gen !== sessionGen) return;
+        showErr(err.message);
+      }
     };
 
     document.getElementById('nbList').onclick = async (e) => {
       const del = e.target.closest('[data-del-nb]');
       if (del) {
+        const gen = sessionGen;
         showErr('');
-        try { await call('deleteNotebook', { notebookId: Number(del.dataset.delNb) }); await refresh(); }
-        catch (err) { showErr(err.message); }
+        try {
+          await call('deleteNotebook', { notebookId: Number(del.dataset.delNb) });
+          if (gen !== sessionGen) return;
+          await refresh(gen);
+        } catch (err) {
+          if (gen !== sessionGen) return;
+          showErr(err.message);
+        }
         return;
       }
       const btn = e.target.closest('[data-nb]');
@@ -343,6 +360,7 @@
 
     document.getElementById('noteForm').onsubmit = async (e) => {
       e.preventDefault();
+      const gen = sessionGen;
       showErr('');
       const nbId = Number(document.getElementById('noteNb').value);
       if (!nbId) return showErr('Create a notebook first.');
@@ -353,11 +371,15 @@
           body: document.getElementById('noteBody').value.trim(),
           pinned: document.getElementById('notePin').checked,
         }, 'id,title');
+        if (gen !== sessionGen) return;
         document.getElementById('noteTitle').value = '';
         document.getElementById('noteBody').value = '';
         document.getElementById('notePin').checked = false;
-        await refresh();
-      } catch (err) { showErr(err.message); }
+        await refresh(gen);
+      } catch (err) {
+        if (gen !== sessionGen) return;
+        showErr(err.message);
+      }
     };
 
     document.getElementById('noteList').onclick = async (e) => {
@@ -366,13 +388,18 @@
       const id = Number(act.closest('.note').dataset.id);
       const cur = notebooks.flatMap((nb) => nb.notes || []).find((n) => n.id === id);
       if (!cur) return;
+      const gen = sessionGen;
       showErr('');
       try {
         if (act.dataset.act === 'done') await call('toggleNote', { noteId: id, done: !cur.done }, 'id,done');
         if (act.dataset.act === 'pin') await call('togglePin', { noteId: id, pinned: !cur.pinned }, 'id,pinned');
         if (act.dataset.act === 'del') await call('deleteNote', { noteId: id });
-        await refresh();
-      } catch (err) { showErr(err.message); }
+        if (gen !== sessionGen) return;
+        await refresh(gen);
+      } catch (err) {
+        if (gen !== sessionGen) return;
+        showErr(err.message);
+      }
     };
 
     bootstrap();

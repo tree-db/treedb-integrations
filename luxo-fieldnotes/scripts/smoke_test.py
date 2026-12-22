@@ -4,12 +4,14 @@
 import argparse
 import json
 import os
+import queue
 import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -50,6 +52,16 @@ def main() -> None:
         data_dir = tempfile.mkdtemp(prefix="fieldnotes-e2e-")
         owns_data_dir = True
 
+    def stop(proc: subprocess.Popen) -> None:
+        if proc.poll() is not None:
+            return
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
     def start() -> tuple[subprocess.Popen, str]:
         env = os.environ.copy()
         env["LISTEN_ADDR"] = f"127.0.0.1:{args.port}"
@@ -63,44 +75,60 @@ def main() -> None:
             text=True,
             bufsize=1,
         )
+        log_q: queue.Queue[str | None] = queue.Queue()
+
+        def _reader() -> None:
+            assert proc.stdout is not None
+            try:
+                for line in proc.stdout:
+                    log_q.put(line)
+            finally:
+                log_q.put(None)
+
+        reader = threading.Thread(target=_reader, daemon=True)
+        reader.start()
+
         bound_url = ""
         lines: list[str] = []
-        deadline = time.time() + 15
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                rest = proc.stdout.read() if proc.stdout else ""
-                lines.append(rest)
-                raise RuntimeError(
-                    f"server exited early with code {proc.returncode}:\n{''.join(lines)}"
-                )
-            if not bound_url and proc.stdout is not None:
-                line = proc.stdout.readline()
-                if line:
-                    lines.append(line)
-                    m = READY_RE.search(line)
+        deadline = time.monotonic() + 15.0
+        try:
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    while True:
+                        try:
+                            item = log_q.get_nowait()
+                            if item is None:
+                                break
+                            lines.append(item)
+                        except queue.Empty:
+                            break
+                    raise RuntimeError(
+                        f"server exited early with code {proc.returncode}:\n{''.join(lines)}"
+                    )
+                if not bound_url:
+                    remaining = max(0.05, min(0.2, deadline - time.monotonic()))
+                    try:
+                        item = log_q.get(timeout=remaining)
+                    except queue.Empty:
+                        continue
+                    if item is None:
+                        continue
+                    lines.append(item)
+                    m = READY_RE.search(item)
                     if m:
                         bound_url = m.group(1)
-            if bound_url:
-                try:
-                    with urllib.request.urlopen(bound_url + "/health", timeout=1) as resp:
-                        if resp.status == 200 and proc.poll() is None:
-                            return proc, bound_url
-                except Exception:
-                    time.sleep(0.05)
-        proc.terminate()
-        out, _ = proc.communicate(timeout=5)
-        lines.append(out or "")
-        raise RuntimeError(f"server failed to start:\n{''.join(lines)}")
-
-    def stop(proc: subprocess.Popen) -> None:
-        if proc.poll() is not None:
-            return
-        proc.send_signal(signal.SIGTERM)
-        try:
-            proc.wait(timeout=8)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
+                if bound_url:
+                    try:
+                        with urllib.request.urlopen(bound_url + "/health", timeout=1) as resp:
+                            if resp.status == 200 and proc.poll() is None:
+                                return proc, bound_url
+                    except Exception:
+                        time.sleep(0.05)
+            raise RuntimeError(f"server failed to start within 15s:\n{''.join(lines)}")
+        except Exception:
+            stop(proc)
+            reader.join(timeout=1.0)
+            raise
 
     def rpc(base: str, fn: str, params=None, token=None, select: str = ""):
         body = {"$api": fn}

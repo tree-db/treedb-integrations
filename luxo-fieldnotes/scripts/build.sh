@@ -32,11 +32,15 @@ require (
 	github.com/light-speak/luxo/pkg/lux/pg v0.0.0
 	treedb.dev v0.0.0
 )
-
-replace github.com/light-speak/luxo => $LUXO_DIR
-replace github.com/light-speak/luxo/pkg/lux/pg => $LUXO_DIR/pkg/lux/pg
-replace treedb.dev => $TREEDB_DIR
 EOF
+
+(
+  cd "$WORK_DIR"
+  go mod edit \
+    -replace "github.com/light-speak/luxo=$LUXO_DIR" \
+    -replace "github.com/light-speak/luxo/pkg/lux/pg=$LUXO_DIR/pkg/lux/pg" \
+    -replace "treedb.dev=$TREEDB_DIR"
+)
 
 echo "Generating Luxo service code..."
 (cd "$WORK_DIR" && "$OUT_DIR/luxo" gen && go mod tidy)

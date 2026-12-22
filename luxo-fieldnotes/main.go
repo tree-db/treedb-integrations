@@ -11,7 +11,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/signal"
@@ -24,6 +23,8 @@ import (
 	notes_resolver "fieldnotes2/service/notes/resolver"
 
 	"github.com/light-speak/luxo/pkg/lux"
+	"github.com/light-speak/luxo/pkg/lux/api"
+	"github.com/light-speak/luxo/pkg/lux/auth"
 	"github.com/light-speak/luxo/pkg/lux/dataloader"
 	"github.com/light-speak/luxo/pkg/lux/luvia"
 	pg "github.com/light-speak/luxo/pkg/lux/pg"
@@ -147,17 +148,8 @@ func main() {
 	dsn := fmt.Sprintf("postgres://treedb:treedb@/postgres?host=%s&sslmode=disable", url.QueryEscape(sockDir))
 	log.Printf("embedded pgwire listening on unix:%s (data=%s)", sockPath, dataDir)
 
-	// 4. Start internal Luxo / Luvia server on another ephemeral loopback port
-	luviaLn, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		log.Fatalf("reserve luvia port: %v", err)
-	}
-	_, luviaPort, _ := net.SplitHostPort(luviaLn.Addr().String())
-	_ = luviaLn.Close()
-	_ = os.Setenv("APP_PORT", luviaPort)
-	_ = os.Setenv("PORT", luviaPort)
-	_ = os.Setenv("HOST", "127.0.0.1")
-
+	// 4. Mount Luxo / Luvia router directly on the single public HTTP server
+	// (no secondary loopback port, close-and-rebind race, or reverse proxy).
 	gw := luvia.New()
 	if err := notes_luxo.RegisterSchema(gw.Router.Schema); err != nil {
 		log.Fatalf("register schema: %v", err)
@@ -183,30 +175,32 @@ func main() {
 		log.Fatalf("register federation resolvers: %v", err)
 	}
 
-	gwErrCh := make(chan error, 1)
-	go func() {
-		if err := gw.ServeWithReadiness(Version, db.CheckReady); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			gwErrCh <- err
+	jwtCfg, err := auth.LoadConfig()
+	if err != nil {
+		log.Fatalf("load auth config: %v", err)
+	}
+	gw.Router.Version = Version
+	var luviaHandler http.Handler = gw.Router
+	luviaHandler = api.TraceMiddleware(luviaHandler)
+	luviaHandler = luvia.AuthMiddleware(jwtCfg, luviaHandler)
+
+	// 5. Public single-port HTTP server serving embedded UI + /luvia directly
+	mux := http.NewServeMux()
+	mux.Handle("/luvia", luviaHandler)
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) {
+		if err := db.CheckReady(r.Context()); err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
-		gwErrCh <- nil
-	}()
-
-	// Wait for internal Luvia listener and fail fast if startup fails or times out
-	luviaURL := "http://127.0.0.1:" + luviaPort
-	if err := waitReady(ctx, luviaURL+"/health", gwErrCh); err != nil {
-		log.Fatalf("internal luvia gateway failed to become ready: %v", err)
-	}
-
-	// 5. Public single-port HTTP server serving embedded UI + /luvia proxy
-	target, _ := url.Parse(luviaURL)
-	proxy := httputil.NewSingleHostReverseProxy(target)
-
-	mux := http.NewServeMux()
-	mux.Handle("/luvia", proxy)
-	mux.Handle("/luvia/", proxy)
-	mux.Handle("/health", proxy)
-	mux.Handle("/ready", proxy)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ready"}`))
+	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
@@ -258,36 +252,6 @@ func initSchema(ctx context.Context, db *sql.DB) error {
 		}
 	}
 	return nil
-}
-
-func waitReady(ctx context.Context, rawURL string, errCh <-chan error) error {
-	client := &http.Client{Timeout: 500 * time.Millisecond}
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		select {
-		case err := <-errCh:
-			if err != nil {
-				return err
-			}
-			return errors.New("gateway exited before becoming ready")
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-		if err != nil {
-			return err
-		}
-		resp, err := client.Do(req)
-		if err == nil {
-			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				return nil
-			}
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	return fmt.Errorf("%s did not report 200 within 10s", rawURL)
 }
 
 func envOr(key, fallback string) string {

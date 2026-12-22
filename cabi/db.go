@@ -11,10 +11,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
+	stdsql "database/sql"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
+	tdsql "treedb.dev/sql"
 )
 
 const treedbEngineVersion = "v0.1.24"
@@ -43,6 +46,18 @@ func openDBFromJSON(raw string) (*dbHandle, int32, error) {
 	}
 	if cfg.AllowCopyFromFile && len(cfg.CopyFromRoots) == 0 {
 		return nil, statusErrInvalidArg, errors.New("treedb: allow_copy_from_file requires non-empty copy_from_roots")
+	}
+	copyFromRoots := make([]string, 0, len(cfg.CopyFromRoots))
+	for _, root := range cfg.CopyFromRoots {
+		if strings.TrimSpace(root) == "" {
+			copyFromRoots = append(copyFromRoots, root)
+			continue
+		}
+		absRoot, err := filepath.Abs(root)
+		if err != nil {
+			return nil, statusErrInvalidArg, fmt.Errorf("treedb: invalid copy_from_roots entry %q: %w", root, err)
+		}
+		copyFromRoots = append(copyFromRoots, absRoot)
 	}
 
 	profRaw := strings.TrimSpace(cfg.Profile)
@@ -79,7 +94,7 @@ func openDBFromJSON(raw string) (*dbHandle, int32, error) {
 	return &dbHandle{
 		readOnly:          cfg.ReadOnly,
 		allowCopyFromFile: cfg.AllowCopyFromFile,
-		copyFromRoots:     append([]string(nil), cfg.CopyFromRoots...),
+		copyFromRoots:     copyFromRoots,
 		db:                database,
 	}, statusOK, nil
 }
@@ -132,6 +147,30 @@ func (h *dbHandle) ensureCollectionManager() (*collections.CollectionManager, in
 	}
 	h.mgr = collections.NewCollectionManager(backend)
 	return h.mgr, statusOK, nil
+}
+
+func (h *dbHandle) ensureSQLDB() (*stdsql.DB, int32, error) {
+	mgr, code, err := h.ensureCollectionManager()
+	if err != nil {
+		return nil, code, err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || h.db == nil {
+		return nil, statusErrClosed, treedb.ErrClosed
+	}
+	if h.sqlDB != nil {
+		return h.sqlDB, statusOK, nil
+	}
+	if h.allowCopyFromFile && len(h.copyFromRoots) == 0 {
+		return nil, statusErrInvalidArg, errors.New("treedb: allow_copy_from_file requires non-empty copy_from_roots")
+	}
+	var opts []tdsql.Option
+	if h.allowCopyFromFile {
+		opts = append(opts, tdsql.WithAllowCopyFromFile(true), tdsql.WithCopyFromRoots(h.copyFromRoots))
+	}
+	h.sqlDB = tdsql.OpenDB(mgr, opts...)
+	return h.sqlDB, statusOK, nil
 }
 
 //export treedb_abi_version

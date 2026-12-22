@@ -18,7 +18,7 @@ This document is the human-reviewed contract for `github.com/tree-db/treedb-inte
 ## 2. Handles & Memory Ownership
 
 - **Opaque handles:** Every live Go object (`DB`, `Batch`, `Iterator`, `Snapshot`, `Collection`) crosses the C ABI strictly as `uint64_t` backed by `runtime/cgo.Handle` (`0` = invalid/null handle). Raw Go pointers must never cross the C boundary.
-- **Input buffers:** Caller-supplied slices `(const uint8_t* ptr, size_t len)` and UTF-8 strings `(const char* s)` are borrowed only for the duration of the call. Go copies bytes whenever retaining them.
+- **Input buffers:** Caller-supplied slices `(const uint8_t* ptr, size_t len)` and UTF-8 strings `(const char* s)` are borrowed only for the duration of the call. Go copies bytes whenever retaining them. **Note on generated header types:** Go `cgo` does not emit `const` qualifiers on exported Go pointer parameters, so the generated `libtreedb.h` declares `uint8_t*` and `char*` in place of `const uint8_t*` and `const char*` while preserving read-only borrow semantics; callers compiled with `-Wdiscarded-qualifiers` / `-Werror` should cast literals or treat the header as authoritative.
 - **Output buffers & JSON strings:** Callee-allocated byte buffers `(uint8_t** out_ptr, size_t* out_len)` and **all** callee-allocated `char**` strings — including `out_err`, `out_json`, `out_meta_json`, `out_stats_json`, and `out_result_json` — are allocated via `C.CBytes` / `C.CString` and **must** be released by `treedb_free_bytes(uint8_t* ptr, size_t len)` or `treedb_free_string(char* s)` whenever non-`NULL` (including on non-`OK` statuses if populated, e.g. partial ingest results). Both free functions are safe no-ops on `NULL`.
 - **Empty-value vs. missing rule:**
   - `treedb_kv_get`, `treedb_snapshot_get`, and `treedb_collection_get` return `ERR_NOT_FOUND` (`*out_ptr = NULL, *out_len = 0`) when the key/document does not exist.
@@ -206,7 +206,11 @@ Exec:
 }
 ```
 
-Query (`bytes` cells encoded as `{"t": "bytes", "v": "<base64>"}` to avoid silent stringification loss; scalars preserve native JSON types):
+Query (`bytes` cells encoded as `{"t": "bytes", "v": "<base64>"}` to avoid silent stringification loss; non-finite floats encoded as `{"t": "float", "v": "NaN"|"Inf"|"-Inf"}`; scalars preserve native JSON types):
+
+> **v0.1.24 Driver Notes:**
+> - Column `type` is populated from `database/sql`'s `DatabaseTypeName()`; on `treedb.dev v0.1.24`, driver rows do not yet implement `driver.RowsColumnTypeDatabaseTypeName`, so `type` may be `""`.
+> - Each C ABI SQL call runs on the pooled `*sql.DB`. Standalone transaction control statements (`BEGIN`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `END`) are rejected with `TREEDB_ERR_UNSUPPORTED` rather than silently resetting on connection return.
 
 ```json
 {

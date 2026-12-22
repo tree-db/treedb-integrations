@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 )
 
@@ -127,6 +128,16 @@ func decodeSQLParams(raw string) ([]any, error) {
 	return out, nil
 }
 
+type jsonFloat64 float64
+
+func (f jsonFloat64) MarshalJSON() ([]byte, error) {
+	s := strconv.FormatFloat(float64(f), 'g', -1, 64)
+	if !strings.ContainsAny(s, ".eE") {
+		s += ".0"
+	}
+	return []byte(s), nil
+}
+
 func encodeSQLCell(v any) any {
 	switch x := v.(type) {
 	case nil, bool, int64, string:
@@ -141,7 +152,7 @@ func encodeSQLCell(v any) any {
 		if math.IsInf(x, -1) {
 			return map[string]string{"t": "float", "v": "-Inf"}
 		}
-		return x
+		return jsonFloat64(x)
 	case int:
 		return int64(x)
 	case int32:

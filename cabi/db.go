@@ -91,12 +91,24 @@ func openDBFromJSON(raw string) (*dbHandle, int32, error) {
 	if err != nil {
 		return nil, mapGoErr(err), err
 	}
-	return &dbHandle{
+	h := &dbHandle{
 		readOnly:          cfg.ReadOnly,
 		allowCopyFromFile: cfg.AllowCopyFromFile,
 		copyFromRoots:     copyFromRoots,
 		db:                database,
-	}, statusOK, nil
+	}
+	// Activate NativeSemanticBackend eagerly on writable opens before any raw
+	// KV write advances logicalSeq (otherwise cow_native_activation refuses later
+	// activation with ErrNativeSemanticUnsupported).
+	if !cfg.ReadOnly {
+		backend, serr := database.NativeSemanticBackend()
+		if serr != nil {
+			_ = database.Close()
+			return nil, statusErrUnsupported, fmt.Errorf("treedb: semantic backend unavailable: %w", serr)
+		}
+		h.mgr = collections.NewCollectionManager(backend)
+	}
+	return h, statusOK, nil
 }
 
 func (h *dbHandle) close() error {

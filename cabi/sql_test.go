@@ -44,6 +44,15 @@ func TestCABI_SQLParamQueryAndCopyFromRoot(t *testing.T) {
 		t.Fatal("expected error on top-level JSON null params")
 	}
 
+	// Finite integral floats must preserve a decimal point so Rust/Python preserve float type.
+	fb, err := json.Marshal(encodeSQLCell(float64(1.0)))
+	if err != nil || string(fb) != "1.0" {
+		t.Fatalf("encodeSQLCell(1.0) marshaled to %q err=%v, want 1.0", string(fb), err)
+	}
+	if fb32, err := json.Marshal(encodeSQLCell(float32(2.0))); err != nil || string(fb32) != "2.0" {
+		t.Fatalf("encodeSQLCell(float32(2.0)) marshaled to %q err=%v, want 2.0", string(fb32), err)
+	}
+
 	// Standalone transaction control detection (pooled SQL calls must reject).
 	for _, stmt := range []string{
 		"BEGIN", "  begin; ", "\fBEGIN", "\vBEGIN", "BEGIN/*c*/", "BEGIN--c",

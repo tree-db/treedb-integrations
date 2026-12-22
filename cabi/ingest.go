@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"strings"
 
+	treedb "treedb.dev"
 	"treedb.dev/collections"
 )
 
@@ -76,6 +77,9 @@ func treedb_collection_ingest_files_json(rawCol C.uint64_t, optsJSON *C.char, ou
 		}
 		ch, err := lookupHandle[*collectionHandle](rawCol)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		var req ingestFilesOptionsJSON
@@ -108,21 +112,23 @@ func treedb_collection_ingest_files_json(rawCol C.uint64_t, optsJSON *C.char, ou
 			BatchSize:      req.BatchSize,
 			LiteralPaths:   req.LiteralPaths,
 		})
+		if err == nil || res.FilesProcessed > 0 || res.RowsInserted > 0 || res.RowsSkipped > 0 || res.BytesRead > 0 {
+			out := ingestFilesResultJSON{
+				FilesProcessed: res.FilesProcessed,
+				RowsInserted:   res.RowsInserted,
+				RowsSkipped:    res.RowsSkipped,
+				BytesRead:      res.BytesRead,
+				WallDurationNs: res.WallDuration.Nanoseconds(),
+			}
+			if buf, merr := json.Marshal(out); merr == nil {
+				writeOutCString(string(buf), outResultJSON)
+			} else if err == nil {
+				return statusErrInternal, merr
+			}
+		}
 		if err != nil {
 			return mapGoErr(err), err
 		}
-		out := ingestFilesResultJSON{
-			FilesProcessed: res.FilesProcessed,
-			RowsInserted:   res.RowsInserted,
-			RowsSkipped:    res.RowsSkipped,
-			BytesRead:      res.BytesRead,
-			WallDurationNs: res.WallDuration.Nanoseconds(),
-		}
-		buf, err := json.Marshal(out)
-		if err != nil {
-			return statusErrInternal, err
-		}
-		writeOutCString(string(buf), outResultJSON)
 		return statusOK, nil
 	}))
 }

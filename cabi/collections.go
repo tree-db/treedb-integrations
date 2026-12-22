@@ -27,6 +27,9 @@ func treedb_collection_create(rawDB C.uint64_t, metaJSON *C.char, outMetaJSON **
 		}
 		h, err := lookupHandle[*dbHandle](rawDB)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		var meta collections.CollectionMeta
@@ -64,6 +67,9 @@ func treedb_collection_drop(rawDB C.uint64_t, name *C.char, outDropped *C.uint8_
 		}
 		h, err := lookupHandle[*dbHandle](rawDB)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		mgr, code, err := h.ensureCollectionManager()
@@ -89,6 +95,9 @@ func treedb_collection_list_json(rawDB C.uint64_t, outJSON **C.char, outErr **C.
 	return C.int32_t(runExport(outErr, func() (int32, error) {
 		h, err := lookupHandle[*dbHandle](rawDB)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		mgr, code, err := h.ensureCollectionManager()
@@ -122,6 +131,9 @@ func treedb_collection_open(rawDB C.uint64_t, name *C.char, outCol *C.uint64_t, 
 		}
 		h, err := lookupHandle[*dbHandle](rawDB)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		mgr, code, err := h.ensureCollectionManager()
@@ -180,6 +192,9 @@ func treedb_collection_insert(rawCol C.uint64_t, id *C.uint8_t, idLen C.size_t, 
 	return C.int32_t(runExport(outErr, func() (int32, error) {
 		ch, err := lookupHandle[*collectionHandle](rawCol)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		ch.mu.Lock()
@@ -190,10 +205,16 @@ func treedb_collection_insert(rawCol C.uint64_t, id *C.uint8_t, idLen C.size_t, 
 		}
 		idBytes, err := cBytesSlice(id, idLen)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		docBytes, err := cBytesSlice(doc, docLen)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		storedID, err := col.Insert(idBytes, docBytes)
@@ -216,6 +237,9 @@ func treedb_collection_get(rawCol C.uint64_t, id *C.uint8_t, idLen C.size_t, out
 	return C.int32_t(runExport(outErr, func() (int32, error) {
 		ch, err := lookupHandle[*collectionHandle](rawCol)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		ch.mu.Lock()
@@ -226,6 +250,9 @@ func treedb_collection_get(rawCol C.uint64_t, id *C.uint8_t, idLen C.size_t, out
 		}
 		idBytes, err := cBytesSlice(id, idLen)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		docBytes, found, err := col.GetInto(idBytes, nil)
@@ -245,6 +272,9 @@ func treedb_collection_delete(rawCol C.uint64_t, id *C.uint8_t, idLen C.size_t, 
 	return C.int32_t(runExport(outErr, func() (int32, error) {
 		ch, err := lookupHandle[*collectionHandle](rawCol)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		ch.mu.Lock()
@@ -255,6 +285,9 @@ func treedb_collection_delete(rawCol C.uint64_t, id *C.uint8_t, idLen C.size_t, 
 		}
 		idBytes, err := cBytesSlice(id, idLen)
 		if err != nil {
+			if errors.Is(err, treedb.ErrClosed) {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		if err := col.Delete(idBytes); err != nil {

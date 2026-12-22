@@ -183,7 +183,10 @@ func run() error {
 
 	jwtCfg, err := auth.LoadConfig()
 	if err != nil {
-		log.Fatalf("load auth config: %v", err)
+		return fmt.Errorf("load auth config: %w", err)
+	}
+	if jwtCfg.Expires < time.Second {
+		return fmt.Errorf("JWT_EXPIRES must be at least 1s, got %s", jwtCfg.Expires)
 	}
 	gw.Router.Version = Version
 	var luviaHandler http.Handler = gw.Router
@@ -221,7 +224,11 @@ func run() error {
 		log.Fatalf("http listen %s: %v", listenAddr, err)
 	}
 	httpSrv := &http.Server{
-		Handler: mux,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	shutdownErrCh := make(chan error, 1)
 	go func() {

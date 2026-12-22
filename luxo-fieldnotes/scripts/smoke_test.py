@@ -206,7 +206,18 @@ def main() -> None:
 
             st, nbs = rpc(base, "listNotebooks", {}, tok_a, select="id,name,color,notes{id,notebookId,title,body,done,pinned}")
             total_notes = sum(len(x.get("notes") or []) for x in nbs) if isinstance(nbs, list) else -1
-            check(11, "nested listNotebooks A (ANY($1))", st == 200 and isinstance(nbs, list) and len(nbs) == 2 and total_notes == 3, f"nbs={len(nbs) if isinstance(nbs, list) else nbs}, notes={total_notes}")
+            grouped_ok = False
+            if isinstance(nbs, list) and len(nbs) == 2:
+                by_nb = {x["id"]: (x.get("notes") or []) for x in nbs}
+                nb1_notes = by_nb.get(nb1["id"], [])
+                nb2_notes = by_nb.get(nb2["id"], [])
+                grouped_ok = (
+                    {nt["id"] for nt in nb1_notes} == {n1["id"], n2["id"]}
+                    and all(nt.get("notebookId") == nb1["id"] for nt in nb1_notes)
+                    and {nt["id"] for nt in nb2_notes} == {n3["id"]}
+                    and all(nt.get("notebookId") == nb2["id"] for nt in nb2_notes)
+                )
+            check(11, "nested listNotebooks A (ANY($1))", st == 200 and grouped_ok and total_notes == 3, f"nbs={len(nbs) if isinstance(nbs, list) else nbs}, notes={total_notes}")
 
             st, tn = rpc(base, "toggleNote", {"noteId": n1["id"], "done": True}, tok_a, select="id,done")
             check(12, "toggleNote n1 done=true", st == 200 and tn.get("done") is True, f"done={tn.get('done')}")

@@ -351,15 +351,17 @@
     document.getElementById('nbForm').onsubmit = async (e) => {
       e.preventDefault();
       const gen = sessionGen;
+      const nbNameEl = document.getElementById('nbName');
+      const submittedName = nbNameEl.value;
+      const name = submittedName.trim();
+      const color = document.getElementById('nbColor').value;
       showErr('');
       try {
-        const nb = await call('createNotebook', {
-          name: document.getElementById('nbName').value.trim(),
-          color: document.getElementById('nbColor').value,
-        }, 'id,name,color');
+        const nb = await call('createNotebook', { name, color }, 'id,name,color');
         if (gen !== sessionGen) return;
-        document.getElementById('nbName').value = '';
+        if (nbNameEl.value === submittedName) nbNameEl.value = '';
         selectedNbId = nb.id;
+        noteTargetNbId = nb.id;
         await refresh(gen);
       } catch (err) {
         if (gen !== sessionGen) return;
@@ -399,17 +401,23 @@
       showErr('');
       const nbId = Number(document.getElementById('noteNb').value);
       if (!nbId) return showErr('Create a notebook first.');
+      const titleEl = document.getElementById('noteTitle');
+      const bodyEl = document.getElementById('noteBody');
+      const pinEl = document.getElementById('notePin');
+      const submittedTitle = titleEl.value;
+      const submittedBody = bodyEl.value;
+      const submittedPin = pinEl.checked;
       try {
         await call('createNote', {
           notebookId: nbId,
-          title: document.getElementById('noteTitle').value.trim(),
-          body: document.getElementById('noteBody').value.trim(),
-          pinned: document.getElementById('notePin').checked,
+          title: submittedTitle.trim(),
+          body: submittedBody.trim(),
+          pinned: submittedPin,
         }, 'id,title');
         if (gen !== sessionGen) return;
-        document.getElementById('noteTitle').value = '';
-        document.getElementById('noteBody').value = '';
-        document.getElementById('notePin').checked = false;
+        if (titleEl.value === submittedTitle) titleEl.value = '';
+        if (bodyEl.value === submittedBody) bodyEl.value = '';
+        if (pinEl.checked === submittedPin) pinEl.checked = false;
         await refresh(gen);
       } catch (err) {
         if (gen !== sessionGen) return;
@@ -424,16 +432,26 @@
       const cur = notebooks.flatMap((nb) => nb.notes || []).find((n) => n.id === id);
       if (!cur) return;
       const gen = sessionGen;
+      const isDoneToggle = act.dataset.act === 'done';
+      const prevDone = Boolean(cur.done);
+      const nextDone = isDoneToggle ? act.checked : prevDone;
+      if (isDoneToggle) act.disabled = true;
       showErr('');
       try {
-        if (act.dataset.act === 'done') await call('toggleNote', { noteId: id, done: !cur.done }, 'id,done');
+        if (isDoneToggle) await call('toggleNote', { noteId: id, done: nextDone }, 'id,done');
         if (act.dataset.act === 'pin') await call('togglePin', { noteId: id, pinned: !cur.pinned }, 'id,pinned');
         if (act.dataset.act === 'del') await call('deleteNote', { noteId: id });
         if (gen !== sessionGen) return;
         await refresh(gen);
       } catch (err) {
         if (gen !== sessionGen) return;
+        if (isDoneToggle) {
+          act.checked = prevDone;
+          act.disabled = false;
+        }
         showErr(err.message);
+      } finally {
+        if (isDoneToggle && gen === sessionGen) act.disabled = false;
       }
     };
 

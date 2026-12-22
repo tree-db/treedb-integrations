@@ -94,8 +94,8 @@ jobs:
         run: |
           cabi/build.sh cabi/dist
           cd rust
-          TREEDB_CABI_DIR="$PWD/../cabi/dist" cargo test --workspace
-          TREEDB_CABI_DIR="$PWD/../cabi/dist" cargo run --example embedded_quickstart
+          TREEDB_CABI_DIR="$PWD/../cabi/dist" LD_LIBRARY_PATH="$PWD/../cabi/dist" cargo test --workspace
+          TREEDB_CABI_DIR="$PWD/../cabi/dist" LD_LIBRARY_PATH="$PWD/../cabi/dist" cargo run --example embedded_quickstart
 
   python-embedded:
     runs-on: ubuntu-latest
@@ -113,7 +113,9 @@ jobs:
       - name: Build cabi, build wheel, and run pytest
         run: |
           cabi/build.sh cabi/dist
-          python3 -m pip install --upgrade pip maturin pytest patchelf
+          python3 -m venv /tmp/py-venv
+          source /tmp/py-venv/bin/activate
+          python -m pip install --upgrade pip maturin pytest patchelf
           cd python/treedb
           TREEDB_CABI_DIR="$PWD/../../cabi/dist" LD_LIBRARY_PATH="$PWD/../../cabi/dist" maturin develop --release
           LD_LIBRARY_PATH="$PWD/../../cabi/dist" pytest -v

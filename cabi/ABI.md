@@ -19,7 +19,7 @@ This document is the human-reviewed contract for `github.com/tree-db/treedb-inte
 
 - **Opaque handles:** Every live Go object (`DB`, `Batch`, `Iterator`, `Snapshot`, `Collection`) crosses the C ABI strictly as `uint64_t` backed by `runtime/cgo.Handle` (`0` = invalid/null handle). Raw Go pointers must never cross the C boundary.
 - **Input buffers:** Caller-supplied slices `(const uint8_t* ptr, size_t len)` and UTF-8 strings `(const char* s)` are borrowed only for the duration of the call. Go copies bytes whenever retaining them.
-- **Output buffers:** Callee-allocated byte buffers `(uint8_t** out_ptr, size_t* out_len)` and error strings `(char** out_err)` are allocated via `C.CBytes` / `C.CString` and **must** be released by `treedb_free_bytes(uint8_t* ptr, size_t len)` or `treedb_free_string(char* s)`. Both free functions are safe no-ops on `NULL`.
+- **Output buffers & JSON strings:** Callee-allocated byte buffers `(uint8_t** out_ptr, size_t* out_len)` and **all** callee-allocated `char**` strings — including `out_err`, `out_json`, `out_meta_json`, `out_stats_json`, and `out_result_json` — are allocated via `C.CBytes` / `C.CString` and **must** be released by `treedb_free_bytes(uint8_t* ptr, size_t len)` or `treedb_free_string(char* s)` whenever non-`NULL` (including on non-`OK` statuses if populated, e.g. partial ingest results). Both free functions are safe no-ops on `NULL`.
 - **Empty-value vs. missing rule:**
   - `treedb_kv_get`, `treedb_snapshot_get`, and `treedb_collection_get` return `ERR_NOT_FOUND` (`*out_ptr = NULL, *out_len = 0`) when the key/document does not exist.
   - A present **0-byte** value returns `TREEDB_OK` (`*out_ptr = NULL, *out_len = 0`). Callers must distinguish strictly by status code, never by pointer nullness.
@@ -51,7 +51,8 @@ Every `//export` function returning `int32_t` (`treedb_status_t`) runs under `de
 - **Thread safety:** A `DB` handle is safe for concurrent calls from multiple OS threads. `Batch` and `Iterator` handles are single-owner (callers synchronize concurrent use).
 - **Close semantics:**
   - `treedb_db_close(db, out_err)` is **idempotent**: closing an already-closed handle returns `TREEDB_OK`. The first close returns any real underlying close error (`sqlDB.Close()`, `mgr.Close()`, `db.Close()` joined via `errors.Join`) and invalidates the handle.
-  - Every other operation on a closed `DB` (or child handle after its parent `DB` closes) returns `TREEDB_ERR_CLOSED`.
+  - Child close functions (`treedb_batch_close`, `treedb_iter_close`, `treedb_snapshot_close`, `treedb_collection_close`) are also **idempotent** and always release the child handle (even if the parent `DB` has already closed), returning `TREEDB_OK` on already-closed handles.
+  - Every other (non-close) operation on a closed `DB` (or child handle after its parent `DB` closes) returns `TREEDB_ERR_CLOSED`.
 - **Close order inside `treedb_db_close`:** `sqlDB.Close()` (if initialized) → `mgr.Close()` (if initialized) → `db.Close()`.
 - **Storage layout & lock:** TreeDB stores a **directory** (`index.db`, WAL, value log), not a single file. Opening a second writer on the same directory fails with `TREEDB_ERR_LOCKED`.
 - **Non-fork-safety:** Once the Go runtime initializes inside the host process, `os.fork()` (including Linux Python `multiprocessing` default `fork` start method) is **unsupported**. Python callers must use `multiprocessing.get_context("spawn")`.
@@ -84,7 +85,7 @@ Every `//export` function returning `int32_t` (`treedb_status_t`) runs under `de
 | `treedb_batch_write` | `int32_t treedb_batch_write(uint64_t batch, char** out_err)` | Commits batch |
 | `treedb_batch_write_sync` | `int32_t treedb_batch_write_sync(uint64_t batch, char** out_err)` | Commits batch synchronously |
 | `treedb_batch_close` | `int32_t treedb_batch_close(uint64_t batch, char** out_err)` | Idempotent close; frees handle |
-| `treedb_iter_new` | `int32_t treedb_iter_new(uint64_t db, const uint8_t* start, size_t start_len, const uint8_t* end, size_t end_len, uint8_t reverse, uint64_t* out_iter, char** out_err)` | `len==0` means unbounded |
+| `treedb_iter_new` | `int32_t treedb_iter_new(uint64_t db, const uint8_t* start, size_t start_len, const uint8_t* end, size_t end_len, uint8_t reverse, uint64_t* out_iter, char** out_err)` | Range is `[start, end)` (`start` inclusive, `end` exclusive; `len==0` = unbounded). Initially positioned on the first matching entry (last matching entry when `reverse != 0`); call `treedb_iter_valid` before reading and `treedb_iter_next` to advance |
 | `treedb_iter_valid` | `int32_t treedb_iter_valid(uint64_t iter, uint8_t* out_valid, char** out_err)` | `1` if positioned on entry |
 | `treedb_iter_next` | `int32_t treedb_iter_next(uint64_t iter, char** out_err)` | Advances iterator |
 | `treedb_iter_key` | `int32_t treedb_iter_key(uint64_t iter, uint8_t** out_key, size_t* out_key_len, char** out_err)` | Copies current key |
@@ -93,7 +94,7 @@ Every `//export` function returning `int32_t` (`treedb_status_t`) runs under `de
 | `treedb_iter_close` | `int32_t treedb_iter_close(uint64_t iter, char** out_err)` | Idempotent close; frees handle |
 | `treedb_snapshot_acquire` | `int32_t treedb_snapshot_acquire(uint64_t db, uint64_t* out_snap, char** out_err)` | Acquires point-in-time snapshot |
 | `treedb_snapshot_get` | `int32_t treedb_snapshot_get(uint64_t snap, const uint8_t* key, size_t key_len, uint8_t** out_val, size_t* out_val_len, char** out_err)` | `ERR_NOT_FOUND` if missing |
-| `treedb_snapshot_iter_new` | `int32_t treedb_snapshot_iter_new(uint64_t snap, const uint8_t* start, size_t start_len, const uint8_t* end, size_t end_len, uint8_t reverse, uint64_t* out_iter, char** out_err)` | Snapshot iterator |
+| `treedb_snapshot_iter_new` | `int32_t treedb_snapshot_iter_new(uint64_t snap, const uint8_t* start, size_t start_len, const uint8_t* end, size_t end_len, uint8_t reverse, uint64_t* out_iter, char** out_err)` | Snapshot iterator with identical `[start, end)` bounds and initial-position semantics as `treedb_iter_new` |
 | `treedb_snapshot_close` | `int32_t treedb_snapshot_close(uint64_t snap, char** out_err)` | Idempotent close; frees handle |
 
 ### C3 — Collections & File / Parquet Ingest
@@ -108,7 +109,7 @@ Every `//export` function returning `int32_t` (`treedb_status_t`) runs under `de
 | `treedb_collection_insert` | `int32_t treedb_collection_insert(uint64_t col, const uint8_t* id, size_t id_len, const uint8_t* doc, size_t doc_len, uint8_t** out_id, size_t* out_id_len, char** out_err)` | Returns stored document ID bytes |
 | `treedb_collection_get` | `int32_t treedb_collection_get(uint64_t col, const uint8_t* id, size_t id_len, uint8_t** out_doc, size_t* out_doc_len, char** out_err)` | `ERR_NOT_FOUND` if missing |
 | `treedb_collection_delete` | `int32_t treedb_collection_delete(uint64_t col, const uint8_t* id, size_t id_len, char** out_err)` | Deletes document by ID |
-| `treedb_collection_ingest_files_json` | `int32_t treedb_collection_ingest_files_json(uint64_t col, const char* opts_json, char** out_result_json, char** out_err)` | Wraps `Collection.IngestFiles` |
+| `treedb_collection_ingest_files_json` | `int32_t treedb_collection_ingest_files_json(uint64_t col, const char* opts_json, char** out_result_json, char** out_err)` | Wraps `Collection.IngestFiles`. On error after partial commits, still populates `out_result_json` when non-zero progress occurred (caller must free it and avoid blind retry) |
 
 ### C4 — Embedded SQL
 

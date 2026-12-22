@@ -1,0 +1,461 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Fieldnotes v2 · Single-Binary Luxo + Embedded TreeDB</title>
+  <style>
+    :root {
+      --bg: #f6f5f0;
+      --surface: #ffffff;
+      --surface-muted: #efede6;
+      --ink: #17201b;
+      --ink-muted: #58635c;
+      --border: #dddad0;
+      --accent: #256448;
+      --accent-hover: #1d4f39;
+      --accent-soft: #e6f0eb;
+      --danger: #9f2f2f;
+      --danger-soft: #fbecec;
+      --radius: 10px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--sans); -webkit-font-smoothing: antialiased; }
+    .wrap { max-width: 1040px; margin: 0 auto; padding: 24px 20px 64px; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 14px; padding-bottom: 18px; border-bottom: 1px solid var(--border); }
+    h1 { margin: 0; font-size: 25px; letter-spacing: -0.025em; }
+    .sub { margin: 4px 0 0; font-size: 13.5px; color: var(--ink-muted); }
+    .pills { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px; background: var(--surface); border: 1px solid var(--border); font-family: var(--mono); font-size: 11.5px; color: var(--ink-muted); }
+    .pill strong { color: var(--ink); }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; }
+    .auth-box { max-width: 440px; margin: 48px auto; }
+    .auth-box h2 { margin: 0 0 6px; font-size: 20px; }
+    .auth-box p { margin: 0 0 16px; color: var(--ink-muted); font-size: 13.5px; }
+    input, select, textarea { font: inherit; font-size: 14px; color: var(--ink); background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px; outline: none; width: 100%; }
+    input:focus, select:focus, textarea:focus { background: var(--surface); border-color: var(--accent); }
+    button { font: inherit; font-size: 13.5px; font-weight: 600; border: 1px solid transparent; border-radius: 8px; padding: 9px 14px; cursor: pointer; }
+    .btn-primary { background: var(--accent); color: #fff; }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-ghost { background: transparent; color: var(--ink-muted); padding: 6px 9px; font-size: 12.5px; font-weight: 500; }
+    .btn-ghost:hover { background: var(--surface-muted); color: var(--ink); }
+    .btn-danger:hover { background: var(--danger-soft); color: var(--danger); }
+    .stack { display: grid; gap: 10px; }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .layout { margin-top: 20px; display: grid; grid-template-columns: 260px 1fr; gap: 18px; align-items: start; }
+    .nb-list { display: grid; gap: 6px; margin: 12px 0; }
+    .nb-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; width: 100%; text-align: left; padding: 8px 10px; border-radius: 8px; border: 1px solid transparent; background: transparent; font-weight: 500; color: var(--ink); }
+    .nb-item:hover { background: var(--surface-muted); }
+    .nb-item.active { background: var(--accent-soft); color: var(--accent); border-color: #c5ddd1; }
+    .swatch { width: 9px; height: 9px; border-radius: 50%; flex: none; }
+    .count { font-family: var(--mono); font-size: 11px; color: var(--ink-muted); }
+    .note { display: grid; grid-template-columns: auto 1fr auto; gap: 12px; align-items: start; padding: 13px 15px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
+    .note.pinned { border-left: 3px solid var(--accent); }
+    .note.done .note-title { text-decoration: line-through; color: var(--ink-muted); }
+    .note-title { margin: 0; font-size: 15px; font-weight: 600; }
+    .note-body { margin: 4px 0 0; font-size: 13.5px; color: var(--ink-muted); white-space: pre-wrap; }
+    .meta { margin-top: 7px; display: flex; flex-wrap: wrap; gap: 8px; font-family: var(--mono); font-size: 11px; color: var(--ink-muted); }
+    .tag { background: var(--surface-muted); color: var(--ink); padding: 2px 7px; border-radius: 6px; }
+    .err { display: none; margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: var(--danger-soft); color: var(--danger); font-family: var(--mono); font-size: 12.5px; }
+    .inspector { margin-top: 24px; background: #17201b; color: #d9e3dc; border-radius: var(--radius); padding: 13px 15px; font-family: var(--mono); font-size: 11.5px; }
+    .log-row { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; border-bottom: 1px solid rgba(255,255,255,.07); }
+    .log-row:last-child { border-bottom: none; }
+    .log-api { color: #8ad6b0; }
+    @media (max-width: 760px) { .layout { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Fieldnotes v2</h1>
+        <p class="sub">Single Go binary · <strong>Embedded TreeDB pgwire</strong> + Luxo Auth + DataLoader Relations</p>
+      </div>
+      <div class="pills">
+        <span class="pill"><span class="dot"></span>Single Binary</span>
+        <span class="pill">Auth <strong>JWT @withAuth</strong></span>
+        <span class="pill">Relations <strong>@by DataLoader</strong></span>
+        <span class="pill" id="userPill" style="display:none"><strong id="userEmail"></strong> <button class="btn-ghost" id="signOutBtn" type="button">Sign out</button></span>
+      </div>
+    </header>
+
+    <div class="err" id="errBox"></div>
+
+    <section class="card auth-box" id="authView">
+      <h2 id="authTitle">Sign in</h2>
+      <p>Account-owned notebooks and notes stored inside the embedded TreeDB engine.</p>
+      <form class="stack" id="authForm">
+        <input id="emailInput" type="email" placeholder="you@example.com" required />
+        <input id="pwInput" type="password" placeholder="Password (8+ characters)" required minlength="8" />
+        <div class="row">
+          <button class="btn-primary" type="submit" style="flex:1" id="authSubmit">Sign in</button>
+          <button class="btn-ghost" type="button" id="authToggle">Need an account?</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="appView" style="display:none">
+      <div class="layout">
+        <aside class="card">
+          <div class="row" style="justify-content:space-between">
+            <strong style="font-size:13.5px">Notebooks</strong>
+            <span class="count" id="nbCount">0</span>
+          </div>
+          <div class="nb-list" id="nbList"></div>
+          <form class="stack" id="nbForm" style="margin-top:10px; padding-top:10px; border-top:1px solid var(--border)">
+            <input id="nbName" type="text" placeholder="New notebook…" required />
+            <div class="row">
+              <select id="nbColor" style="width:120px">
+                <option value="#256448">Pine</option>
+                <option value="#25548a">Slate</option>
+                <option value="#9a5c1d">Amber</option>
+                <option value="#7a3560">Plum</option>
+              </select>
+              <button class="btn-primary" type="submit" style="flex:1">Create</button>
+            </div>
+          </form>
+        </aside>
+
+        <main class="stack">
+          <form class="card stack" id="noteForm">
+            <div class="row">
+              <input id="noteTitle" type="text" placeholder="Add a note…" required style="flex:1" />
+              <select id="noteNb" style="width:170px"></select>
+              <button class="btn-primary" type="submit">Add</button>
+            </div>
+            <textarea id="noteBody" rows="2" placeholder="Optional details…"></textarea>
+            <label style="font-size:12.5px; color:var(--ink-muted)"><input id="notePin" type="checkbox" style="width:auto; margin-right:6px" />Pin to top</label>
+          </form>
+
+          <div class="stack" id="noteList"></div>
+        </main>
+      </div>
+    </section>
+
+    <section class="inspector">
+      <div class="row" style="justify-content:space-between; margin-bottom:8px; color:#93a699; font-size:11px; text-transform:uppercase; letter-spacing:.06em">
+        <span>Live Luxo Wire Log (POST /luvia)</span>
+        <span id="lastMs">—</span>
+      </div>
+      <div id="logBox"></div>
+    </section>
+  </div>
+
+  <script>
+    let token = localStorage.getItem('fn2_token') || '';
+    let registerMode = false;
+    let notebooks = [];
+    let selectedNbId = null;
+    const logs = [];
+
+    const errBox = document.getElementById('errBox');
+    const authView = document.getElementById('authView');
+    const appView = document.getElementById('appView');
+    const userPill = document.getElementById('userPill');
+    const userEmail = document.getElementById('userEmail');
+
+    function showErr(msg) {
+      errBox.textContent = msg || '';
+      errBox.style.display = msg ? 'block' : 'none';
+    }
+
+    function addLog(api, sel, status, ms) {
+      logs.unshift({ api, sel, status, ms, at: new Date().toLocaleTimeString() });
+      if (logs.length > 10) logs.pop();
+      document.getElementById('lastMs').textContent = `${ms.toFixed(1)} ms`;
+      document.getElementById('logBox').innerHTML = logs.map((l) =>
+        `<div class="log-row"><span class="log-api">${l.at} · ${l.api}${l.sel ? ' $select=' + l.sel : ''}</span><span>${l.status} · ${l.ms.toFixed(1)}ms</span></div>`
+      ).join('');
+    }
+
+    async function call(api, params = {}, select = '') {
+      const body = { $api: api, ...params };
+      if (select) body.$select = select;
+      const headers = { 'Content-Type': 'application/json' };
+      if (token) headers['Authorization'] = 'Bearer ' + token;
+      const t0 = performance.now();
+      const res = await fetch('/luvia', { method: 'POST', headers, body: JSON.stringify(body) });
+      const ms = performance.now() - t0;
+      const text = await res.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+      addLog(api, select, res.status, ms);
+      if (!res.ok) {
+        const err = new Error(data?.message || data?.error || text);
+        err.status = res.status;
+        throw err;
+      }
+      return data?.data ?? data;
+    }
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+    }
+
+    let sessionGen = 0;
+    let refreshSeq = 0;
+    let noteTargetNbId = null;
+
+    function resetSessionUI() {
+      notebooks = [];
+      selectedNbId = null;
+      noteTargetNbId = null;
+      userEmail.textContent = '';
+      userPill.style.display = 'none';
+      document.getElementById('nbCount').textContent = '0';
+      document.getElementById('nbList').innerHTML = '';
+      document.getElementById('noteNb').innerHTML = '';
+      document.getElementById('noteList').innerHTML = '';
+      document.getElementById('nbName').value = '';
+      document.getElementById('noteTitle').value = '';
+      document.getElementById('noteBody').value = '';
+      document.getElementById('notePin').checked = false;
+      showErr('');
+    }
+
+    async function bootstrap() {
+      const gen = ++sessionGen;
+      refreshSeq++;
+      resetSessionUI();
+      if (!token) {
+        authView.style.display = 'block';
+        appView.style.display = 'none';
+        return;
+      }
+      authView.style.display = 'none';
+      appView.style.display = 'none';
+      let me;
+      try {
+        me = await call('me', {}, 'id,email');
+      } catch (e) {
+        if (gen !== sessionGen) return;
+        if (e.status === 401 || e.status === 403) {
+          token = '';
+          localStorage.removeItem('fn2_token');
+          bootstrap();
+          return;
+        }
+        authView.style.display = 'block';
+        showErr(e.message);
+        return;
+      }
+      if (gen !== sessionGen) return;
+      userEmail.textContent = me.email;
+      userPill.style.display = 'inline-flex';
+      appView.style.display = 'block';
+      try {
+        await refresh(gen);
+      } catch (e) {
+        if (gen !== sessionGen) return;
+        showErr(e.message);
+      }
+    }
+
+    async function refresh(gen = sessionGen) {
+      const seq = ++refreshSeq;
+      // Loads notebooks WITH nested notes relation via Luxo DataLoader (@by)
+      const next = await call('listNotebooks', {}, 'id,name,color,notes{id,notebookId,title,body,done,pinned}');
+      if (gen !== sessionGen || seq !== refreshSeq) return;
+      notebooks = Array.isArray(next) ? next : [];
+      if (selectedNbId !== null && !notebooks.some((n) => n.id === selectedNbId)) selectedNbId = null;
+      if (noteTargetNbId !== null && !notebooks.some((n) => n.id === noteTargetNbId)) noteTargetNbId = null;
+      render();
+    }
+
+    function render() {
+      document.getElementById('nbCount').textContent = notebooks.length;
+      const allNotes = notebooks.flatMap((nb) => (nb.notes || []).map((n) => ({ ...n, nbName: nb.name, nbColor: nb.color })));
+      document.getElementById('nbList').innerHTML =
+        `<button type="button" class="nb-item ${selectedNbId === null ? 'active' : ''}" data-nb="all"><span>All notes</span><span class="count">${allNotes.length}</span></button>` +
+        notebooks.map((nb) => `
+          <div class="row" style="gap:2px">
+            <button type="button" class="nb-item ${selectedNbId === nb.id ? 'active' : ''}" data-nb="${nb.id}" style="flex:1">
+              <span class="row"><span class="swatch" style="background:${esc(nb.color)}"></span>${esc(nb.name)}</span>
+              <span class="count">${(nb.notes || []).length}</span>
+            </button>
+            <button type="button" class="btn-ghost btn-danger" data-del-nb="${nb.id}" title="Delete notebook">×</button>
+          </div>`).join('');
+
+      const noteNbEl = document.getElementById('noteNb');
+      noteNbEl.innerHTML = notebooks.map((nb) => `<option value="${nb.id}">${esc(nb.name)}</option>`).join('');
+      if (noteTargetNbId !== null && notebooks.some((n) => n.id === noteTargetNbId)) {
+        noteNbEl.value = String(noteTargetNbId);
+      } else if (selectedNbId !== null && notebooks.some((n) => n.id === selectedNbId)) {
+        noteTargetNbId = selectedNbId;
+        noteNbEl.value = String(selectedNbId);
+      } else if (notebooks.length) {
+        noteTargetNbId = notebooks[0].id;
+        noteNbEl.value = String(noteTargetNbId);
+      }
+
+      const shown = allNotes
+        .filter((n) => selectedNbId === null || n.notebookId === selectedNbId)
+        .sort((a, b) => (Boolean(b.pinned) - Boolean(a.pinned)) || (b.id - a.id));
+
+      document.getElementById('noteList').innerHTML = shown.length
+        ? shown.map((n) => `
+            <article class="note ${n.pinned ? 'pinned' : ''} ${n.done ? 'done' : ''}" data-id="${n.id}">
+              <input type="checkbox" ${n.done ? 'checked' : ''} data-act="done" style="width:18px;height:18px;accent-color:var(--accent);margin-top:2px" />
+              <div>
+                <h3 class="note-title">${esc(n.title)}</h3>
+                ${n.body ? `<p class="note-body">${esc(n.body)}</p>` : ''}
+                <div class="meta">
+                  <span class="tag"><span class="swatch" style="display:inline-block;background:${esc(n.nbColor)};margin-right:5px"></span>${esc(n.nbName)}</span>
+                  <span>#${n.id}</span>
+                  ${n.pinned ? '<span>pinned</span>' : ''}
+                </div>
+              </div>
+              <div class="row">
+                <button type="button" class="btn-ghost" data-act="pin">${n.pinned ? 'Unpin' : 'Pin'}</button>
+                <button type="button" class="btn-ghost btn-danger" data-act="del">Delete</button>
+              </div>
+            </article>`).join('')
+        : `<div class="card" style="text-align:center;color:var(--ink-muted)">${notebooks.length ? 'No notes in this notebook yet.' : 'Create a notebook on the left to get started.'}</div>`;
+    }
+
+    document.getElementById('authToggle').onclick = () => {
+      registerMode = !registerMode;
+      document.getElementById('authTitle').textContent = registerMode ? 'Create account' : 'Sign in';
+      document.getElementById('authSubmit').textContent = registerMode ? 'Create account' : 'Sign in';
+      document.getElementById('authToggle').textContent = registerMode ? 'Have an account?' : 'Need an account?';
+    };
+
+    document.getElementById('authForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const gen = ++sessionGen;
+      showErr('');
+      try {
+        const res = await call(registerMode ? 'registerAccount' : 'signIn', {
+          email: document.getElementById('emailInput').value.trim(),
+          password: document.getElementById('pwInput').value,
+        }, 'token,account{id,email}');
+        if (gen !== sessionGen) return;
+        token = res.token;
+        localStorage.setItem('fn2_token', token);
+        await bootstrap();
+      } catch (err) {
+        if (gen !== sessionGen) return;
+        showErr(err.message);
+      }
+    };
+
+    document.getElementById('signOutBtn').onclick = () => {
+      token = '';
+      localStorage.removeItem('fn2_token');
+      bootstrap();
+    };
+
+    document.getElementById('nbForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const gen = sessionGen;
+      const nbNameEl = document.getElementById('nbName');
+      const submittedName = nbNameEl.value;
+      const name = submittedName.trim();
+      const color = document.getElementById('nbColor').value;
+      showErr('');
+      try {
+        const nb = await call('createNotebook', { name, color }, 'id,name,color');
+        if (gen !== sessionGen) return;
+        if (nbNameEl.value === submittedName) nbNameEl.value = '';
+        selectedNbId = nb.id;
+        noteTargetNbId = nb.id;
+        await refresh(gen);
+      } catch (err) {
+        if (gen !== sessionGen) return;
+        showErr(err.message);
+      }
+    };
+
+    document.getElementById('nbList').onclick = async (e) => {
+      const del = e.target.closest('[data-del-nb]');
+      if (del) {
+        const gen = sessionGen;
+        showErr('');
+        try {
+          await call('deleteNotebook', { notebookId: Number(del.dataset.delNb) });
+          if (gen !== sessionGen) return;
+          await refresh(gen);
+        } catch (err) {
+          if (gen !== sessionGen) return;
+          showErr(err.message);
+        }
+        return;
+      }
+      const btn = e.target.closest('[data-nb]');
+      if (!btn) return;
+      selectedNbId = btn.dataset.nb === 'all' ? null : Number(btn.dataset.nb);
+      if (selectedNbId !== null) noteTargetNbId = selectedNbId;
+      render();
+    };
+
+    document.getElementById('noteNb').onchange = (e) => {
+      noteTargetNbId = e.target.value ? Number(e.target.value) : null;
+    };
+
+    document.getElementById('noteForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const gen = sessionGen;
+      showErr('');
+      const nbId = Number(document.getElementById('noteNb').value);
+      if (!nbId) return showErr('Create a notebook first.');
+      const titleEl = document.getElementById('noteTitle');
+      const bodyEl = document.getElementById('noteBody');
+      const pinEl = document.getElementById('notePin');
+      const submittedTitle = titleEl.value;
+      const submittedBody = bodyEl.value;
+      const submittedPin = pinEl.checked;
+      try {
+        await call('createNote', {
+          notebookId: nbId,
+          title: submittedTitle.trim(),
+          body: submittedBody.trim(),
+          pinned: submittedPin,
+        }, 'id,title');
+        if (gen !== sessionGen) return;
+        if (titleEl.value === submittedTitle) titleEl.value = '';
+        if (bodyEl.value === submittedBody) bodyEl.value = '';
+        if (pinEl.checked === submittedPin) pinEl.checked = false;
+        await refresh(gen);
+      } catch (err) {
+        if (gen !== sessionGen) return;
+        showErr(err.message);
+      }
+    };
+
+    document.getElementById('noteList').onclick = async (e) => {
+      const act = e.target.closest('[data-act]');
+      if (!act) return;
+      const id = Number(act.closest('.note').dataset.id);
+      const cur = notebooks.flatMap((nb) => nb.notes || []).find((n) => n.id === id);
+      if (!cur) return;
+      const gen = sessionGen;
+      const isDoneToggle = act.dataset.act === 'done';
+      const prevDone = Boolean(cur.done);
+      const nextDone = isDoneToggle ? act.checked : prevDone;
+      if (isDoneToggle) act.disabled = true;
+      showErr('');
+      try {
+        if (isDoneToggle) await call('toggleNote', { noteId: id, done: nextDone }, 'id,done');
+        if (act.dataset.act === 'pin') await call('togglePin', { noteId: id, pinned: !cur.pinned }, 'id,pinned');
+        if (act.dataset.act === 'del') await call('deleteNote', { noteId: id });
+        if (gen !== sessionGen) return;
+        await refresh(gen);
+      } catch (err) {
+        if (gen !== sessionGen) return;
+        if (isDoneToggle) {
+          act.checked = prevDone;
+          act.disabled = false;
+        }
+        showErr(err.message);
+      } finally {
+        if (isDoneToggle && gen === sessionGen) act.disabled = false;
+      }
+    };
+
+    bootstrap();
+  </script>
+</body>
+</html>

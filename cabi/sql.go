@@ -7,6 +7,7 @@ package main
 import "C"
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -45,34 +46,50 @@ func decodeSQLParams(raw string) ([]any, error) {
 	}
 	out := make([]any, len(items))
 	for i, item := range items {
+		isNull := len(bytes.TrimSpace(item.V)) == 0 || bytes.Equal(bytes.TrimSpace(item.V), []byte("null"))
 		switch item.T {
 		case "null":
 			out[i] = nil
 		case "bool":
+			if isNull {
+				return nil, fmt.Errorf("treedb: param[%d] bool cannot be null", i)
+			}
 			var v bool
 			if err := json.Unmarshal(item.V, &v); err != nil {
 				return nil, fmt.Errorf("treedb: param[%d] bool: %w", i, err)
 			}
 			out[i] = v
 		case "int64":
+			if isNull {
+				return nil, fmt.Errorf("treedb: param[%d] int64 cannot be null", i)
+			}
 			var v int64
 			if err := json.Unmarshal(item.V, &v); err != nil {
 				return nil, fmt.Errorf("treedb: param[%d] int64: %w", i, err)
 			}
 			out[i] = v
 		case "float64":
+			if isNull {
+				return nil, fmt.Errorf("treedb: param[%d] float64 cannot be null", i)
+			}
 			var v float64
 			if err := json.Unmarshal(item.V, &v); err != nil {
 				return nil, fmt.Errorf("treedb: param[%d] float64: %w", i, err)
 			}
 			out[i] = v
 		case "string":
+			if isNull {
+				return nil, fmt.Errorf("treedb: param[%d] string cannot be null", i)
+			}
 			var v string
 			if err := json.Unmarshal(item.V, &v); err != nil {
 				return nil, fmt.Errorf("treedb: param[%d] string: %w", i, err)
 			}
 			out[i] = v
 		case "bytes":
+			if isNull {
+				return nil, fmt.Errorf("treedb: param[%d] bytes cannot be null", i)
+			}
 			var s string
 			if err := json.Unmarshal(item.V, &s); err != nil {
 				return nil, fmt.Errorf("treedb: param[%d] bytes: %w", i, err)
@@ -83,9 +100,19 @@ func decodeSQLParams(raw string) ([]any, error) {
 			}
 			out[i] = b
 		case "vec_f32":
-			var v []float32
-			if err := json.Unmarshal(item.V, &v); err != nil {
+			if isNull {
+				return nil, fmt.Errorf("treedb: param[%d] vec_f32 cannot be null", i)
+			}
+			var rawVec []*float32
+			if err := json.Unmarshal(item.V, &rawVec); err != nil {
 				return nil, fmt.Errorf("treedb: param[%d] vec_f32: %w", i, err)
+			}
+			v := make([]float32, len(rawVec))
+			for j, elem := range rawVec {
+				if elem == nil {
+					return nil, fmt.Errorf("treedb: param[%d] vec_f32[%d] cannot be null", i, j)
+				}
+				v[j] = *elem
 			}
 			out[i] = v
 		default:

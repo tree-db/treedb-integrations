@@ -1,8 +1,21 @@
 # tree-db/treedb-integrations
 
-Ecosystem connectors for [TreeDB](https://github.com/tree-db/treedb) (`treedb.dev`):
+Ecosystem connectors and non-Go embedded bindings for [TreeDB](https://github.com/tree-db/treedb) (`treedb.dev`):
 
+- **`cabi/`** — Go 1.26 `-buildmode=c-shared` C ABI (`TDB_CABI_V1`, see [`cabi/ABI.md`](cabi/ABI.md))
+- **`rust/`** — Safe idiomatic embedded Rust crate (`treedb-embedded`) over `treedb-sys`
+- **`python/treedb/`** — DuckDB-style embedded Python bindings (`treedb-embedded`, `import treedb`) via `PyO3` + `maturin`
 - **`geth-ethdb/`** — `go-ethereum/ethdb` KeyValueStore adapter
 - **`luxo-fieldnotes/`** — Single-binary [Luxo](https://github.com/light-speak/luxo) + embedded TreeDB + in-process `pgwire` reference app
 - **`postgres-fdw/`** — PostgreSQL 17 Foreign Data Wrapper (C extension + Go bridge)
-- **`python/`** — Python client & Haystack integration
+- **`python/treedb_client/`** — Sync HTTP / `native-wire-tcp` Python client for the TreeDB document service
+- **`python/treedb_haystack/`** — Haystack integration package over `treedb-client`
+
+## Embedded vs. Networked Access
+
+| Mode | Package / Path | Runtime |
+| --- | --- | --- |
+| **Embedded (in-process, no server)** | Go (`treedb.dev`), Rust (`rust/treedb/`), Python (`python/treedb/` / `treedb-embedded`) | Local directory (`index.db`, WAL, value log) with exclusive writer lock |
+| **Client/Server** | Python (`python/treedb_client/` / `treedb-client`), Haystack (`python/treedb_haystack/`) | Connects over HTTP or `native-wire-tcp` to a running TreeDB document service |
+
+> **Pre-Alpha & Runtime Caveats:** On-disk formats may change between `v0.1.x` pre-alpha releases. Embedded Rust/Python bindings embed the Go runtime in-process, so `os.fork()` (including Linux Python `multiprocessing` default `fork`) is unsupported — use `multiprocessing.get_context("spawn")`.

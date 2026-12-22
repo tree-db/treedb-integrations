@@ -1,0 +1,89 @@
+name: Embedded Python Wheels
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "py-v*"
+  pull_request:
+    paths:
+      - "cabi/**"
+      - "rust/**"
+      - "python/treedb/**"
+      - ".github/workflows/wheels.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+            goarch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            goarch: arm64
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Go 1.26.0 and Rust stable
+        run: |
+          curl -fsSL "https://go.dev/dl/go1.26.0.linux-${{ matrix.goarch }}.tar.gz" | tar -C /usr/local -xz
+          echo "/usr/local/go/bin" >> "$GITHUB_PATH"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build cabi, build wheel, auditwheel repair, and clean-venv smoke test
+        run: |
+          cabi/build.sh cabi/dist
+          /opt/python/cp312-cp312/bin/pip install --upgrade pip maturin auditwheel patchelf
+          cd python/treedb
+          TREEDB_CABI_DIR="$PWD/../../cabi/dist" TREEDB_NO_RPATH=1 /opt/python/cp312-cp312/bin/maturin build --release --out /tmp/wheelhouse-raw
+          LD_LIBRARY_PATH="$PWD/../../cabi/dist" /opt/python/cp312-cp312/bin/auditwheel repair /tmp/wheelhouse-raw/*.whl -w /tmp/wheelhouse
+          ls -lh /tmp/wheelhouse/*.whl
+          /opt/python/cp312-cp312/bin/python -m venv /tmp/smoke-venv
+          unset LD_LIBRARY_PATH
+          cd /tmp
+          /tmp/smoke-venv/bin/pip install /tmp/wheelhouse/*.whl
+          /tmp/smoke-venv/bin/python -c "import tempfile, pathlib, treedb; d = pathlib.Path(tempfile.mkdtemp()) / 'db'; db = treedb.open(str(d)); db.set(b'k', b'v'); assert db.get(b'k') == b'v'; db.execute('CREATE TABLE t (_id TEXT PRIMARY KEY, n BIGINT NOT NULL) ENGINE = row;'); db.execute('INSERT INTO t VALUES (\$1, \$2)', ['a', 1]); assert db.execute('SELECT COUNT(*) FROM t').fetchall() == [(1,)]; db.close(); print('SMOKE OK', treedb.engine_version())"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-linux-${{ matrix.arch }}
+          path: /tmp/wheelhouse/*.whl
+
+  build-macos:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build cabi, build wheel, delocate-wheel, and clean-venv smoke test
+        run: |
+          cabi/build.sh cabi/dist
+          python3 -m pip install --upgrade pip maturin delocate
+          cd python/treedb
+          TREEDB_CABI_DIR="$PWD/../../cabi/dist" TREEDB_NO_RPATH=1 maturin build --release --out /tmp/wheelhouse-raw
+          DYLD_LIBRARY_PATH="$PWD/../../cabi/dist" delocate-wheel -w /tmp/wheelhouse -v /tmp/wheelhouse-raw/*.whl
+          ls -lh /tmp/wheelhouse/*.whl
+          python3 -m venv /tmp/smoke-venv
+          unset DYLD_LIBRARY_PATH
+          cd /tmp
+          /tmp/smoke-venv/bin/pip install /tmp/wheelhouse/*.whl
+          /tmp/smoke-venv/bin/python -c "import tempfile, pathlib, treedb; d = pathlib.Path(tempfile.mkdtemp()) / 'db'; db = treedb.open(str(d)); db.set(b'k', b'v'); assert db.get(b'k') == b'v'; db.execute('CREATE TABLE t (_id TEXT PRIMARY KEY, n BIGINT NOT NULL) ENGINE = row;'); db.execute('INSERT INTO t VALUES (\$1, \$2)', ['a', 1]); assert db.execute('SELECT COUNT(*) FROM t').fetchall() == [(1,)]; db.close(); print('SMOKE OK', treedb.engine_version())"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos-arm64
+          path: /tmp/wheelhouse/*.whl

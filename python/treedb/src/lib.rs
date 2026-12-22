@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use pyo3::create_exception;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyList, PyTuple};
+use pyo3::types::{PyBytes, PyTuple};
 
 use treedb_embedded::{
     Database as RustDB, IngestOptions, OpenOptions, Profile, Sizing, SqlParam, SqlValue,
@@ -102,6 +102,19 @@ fn sql_value_to_py(py: Python<'_>, v: SqlValue) -> PyObject {
         SqlValue::Float64(f) => f.into_pyobject(py).unwrap().into_any().unbind(),
         SqlValue::String(s) => s.into_pyobject(py).unwrap().into_any().unbind(),
         SqlValue::Bytes(b) => PyBytes::new(py, &b).into_any().unbind(),
+    }
+}
+
+fn strip_leading_sql_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--") {
+            s = rest.find('\n').map(|i| &rest[i + 1..]).unwrap_or("");
+        } else if let Some(rest) = s.strip_prefix("/*") {
+            s = rest.find("*/").map(|i| &rest[i + 2..]).unwrap_or("");
+        } else {
+            return s;
+        }
     }
 }
 
@@ -497,20 +510,24 @@ impl Database {
         &self,
         py: Python<'_>,
         sql: String,
-        params: Option<&Bound<'_, PyList>>,
+        params: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<QueryResult> {
         let mut decoded_params = Vec::new();
-        if let Some(list) = params {
-            decoded_params.reserve(list.len());
-            for item in list.iter() {
-                decoded_params.push(py_to_sql_param(&item)?);
+        if let Some(seq) = params {
+            if seq.is_instance_of::<pyo3::types::PyString>() || seq.is_instance_of::<PyBytes>() {
+                return Err(InvalidArgumentError::new_err(
+                    "SQL params must be a sequence of values (e.g. list or tuple), not str/bytes",
+                ));
+            }
+            for item in seq.try_iter()? {
+                decoded_params.push(py_to_sql_param(&item?)?);
             }
         }
-        let trimmed = sql.trim_start().to_ascii_uppercase();
-        let is_query = trimmed.starts_with("SELECT")
-            || trimmed.starts_with("WITH")
-            || trimmed.starts_with("EXPLAIN")
-            || trimmed.starts_with("SHOW");
+        let head = strip_leading_sql_comments(&sql).to_ascii_uppercase();
+        let is_query = head.starts_with("SELECT")
+            || head.starts_with("WITH")
+            || head.starts_with("EXPLAIN")
+            || head.starts_with("SHOW");
         if is_query {
             let qr = with_db(&self.inner, py, move |db| db.query(&sql, &decoded_params))?;
             Ok(QueryResult {

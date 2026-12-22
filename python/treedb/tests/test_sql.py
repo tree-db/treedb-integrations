@@ -24,6 +24,10 @@ def test_sql_param_and_copy_root_denial(tmp_path):
         assert res2.fetchall() == [("e1", 42)]
         assert res2.fetchone() is None
 
+        # Tuple params + leading SQL comment.
+        res3 = db.execute("/* report */ SELECT _id FROM events WHERE svc = $1", ("api",))
+        assert res3.fetchall() == [("e1",)]
+
         outside = untrusted / "bad.jsonl"
         outside.write_text('{"_id":"bad","ts":1,"svc":"x"}\n')
         with pytest.raises(treedb.SQLError):

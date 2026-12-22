@@ -1,0 +1,9 @@
+[package]
+name = "treedb-sys"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Low-level C ABI bindings for embedded TreeDB (Go c-shared)"
+repository = "https://github.com/tree-db/treedb-integrations"
+
+[dependencies]

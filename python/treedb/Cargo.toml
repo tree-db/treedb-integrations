@@ -1,0 +1,16 @@
+[package]
+name = "treedb-python"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "PyO3 bindings over safe treedb-embedded Rust crate"
+
+[lib]
+name = "_treedb"
+crate-type = ["cdylib"]
+
+[dependencies]
+base64 = "0.22"
+pyo3 = { version = "0.23", features = ["abi3-py39"] }
+serde_json = "1"
+treedb-embedded = { path = "../../rust/treedb" }

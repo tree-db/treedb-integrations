@@ -1,0 +1,29 @@
+import pytest
+import treedb
+
+
+def test_sql_param_and_copy_root_denial(tmp_path):
+    db_dir = tmp_path / "sql"
+    trusted = tmp_path / "trusted"
+    untrusted = tmp_path / "untrusted"
+    trusted.mkdir()
+    untrusted.mkdir()
+
+    with pytest.raises(treedb.InvalidArgumentError):
+        treedb.open(str(db_dir), allow_copy_from_file=True, copy_from_roots=[])
+
+    with treedb.open(str(db_dir), allow_copy_from_file=True, copy_from_roots=[str(trusted)]) as db:
+        db.execute("CREATE TABLE events (_id TEXT PRIMARY KEY, ts BIGINT NOT NULL, svc TEXT NOT NULL) ENGINE = row;")
+        db.execute("INSERT INTO events (_id, ts, svc) VALUES ($1, $2, $3)", ["e1", 42, "api"])
+        res = db.execute("SELECT _id, ts FROM events WHERE svc = $1", ["api"])
+        assert res.fetchone() == ("e1", 42)
+        assert res.fetchone() is None
+
+        outside = untrusted / "bad.jsonl"
+        outside.write_text('{"_id":"bad","ts":1,"svc":"x"}\n')
+        with pytest.raises(treedb.SQLError):
+            db.execute(f"COPY events FROM '{outside}' WITH (FORMAT jsonl)")
+        db.checkpoint()
+
+    with treedb.open(str(db_dir)) as db2:
+        assert db2.execute("SELECT COUNT(*) FROM events").fetchall() == [(1,)]

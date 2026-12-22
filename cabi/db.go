@@ -13,8 +13,10 @@ import (
 	"fmt"
 	"strings"
 
+	stdsql "database/sql"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
+	tdsql "treedb.dev/sql"
 )
 
 const treedbEngineVersion = "v0.1.24"
@@ -132,6 +134,30 @@ func (h *dbHandle) ensureCollectionManager() (*collections.CollectionManager, in
 	}
 	h.mgr = collections.NewCollectionManager(backend)
 	return h.mgr, statusOK, nil
+}
+
+func (h *dbHandle) ensureSQLDB() (*stdsql.DB, int32, error) {
+	mgr, code, err := h.ensureCollectionManager()
+	if err != nil {
+		return nil, code, err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || h.db == nil {
+		return nil, statusErrClosed, treedb.ErrClosed
+	}
+	if h.sqlDB != nil {
+		return h.sqlDB, statusOK, nil
+	}
+	if h.allowCopyFromFile && len(h.copyFromRoots) == 0 {
+		return nil, statusErrInvalidArg, errors.New("treedb: allow_copy_from_file requires non-empty copy_from_roots")
+	}
+	var opts []tdsql.Option
+	if h.allowCopyFromFile {
+		opts = append(opts, tdsql.WithAllowCopyFromFile(true), tdsql.WithCopyFromRoots(h.copyFromRoots))
+	}
+	h.sqlDB = tdsql.OpenDB(mgr, opts...)
+	return h.sqlDB, statusOK, nil
 }
 
 //export treedb_abi_version

@@ -1,0 +1,232 @@
+package main
+
+/*
+#include <stdint.h>
+#include <stdlib.h>
+*/
+import "C"
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+type sqlParamJSON struct {
+	T string          `json:"t"`
+	V json.RawMessage `json:"v"`
+}
+
+type sqlColumnJSON struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+}
+
+type sqlExecResultJSON struct {
+	RowsAffected int64 `json:"rows_affected"`
+}
+
+type sqlQueryResultJSON struct {
+	Columns []sqlColumnJSON `json:"columns"`
+	Rows    [][]any         `json:"rows"`
+}
+
+func decodeSQLParams(raw string) ([]any, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" {
+		return nil, nil
+	}
+	var items []sqlParamJSON
+	if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+		return nil, fmt.Errorf("treedb: invalid SQL params JSON: %w", err)
+	}
+	out := make([]any, len(items))
+	for i, item := range items {
+		switch item.T {
+		case "null":
+			out[i] = nil
+		case "bool":
+			var v bool
+			if err := json.Unmarshal(item.V, &v); err != nil {
+				return nil, fmt.Errorf("treedb: param[%d] bool: %w", i, err)
+			}
+			out[i] = v
+		case "int64":
+			var v int64
+			if err := json.Unmarshal(item.V, &v); err != nil {
+				return nil, fmt.Errorf("treedb: param[%d] int64: %w", i, err)
+			}
+			out[i] = v
+		case "float64":
+			var v float64
+			if err := json.Unmarshal(item.V, &v); err != nil {
+				return nil, fmt.Errorf("treedb: param[%d] float64: %w", i, err)
+			}
+			out[i] = v
+		case "string":
+			var v string
+			if err := json.Unmarshal(item.V, &v); err != nil {
+				return nil, fmt.Errorf("treedb: param[%d] string: %w", i, err)
+			}
+			out[i] = v
+		case "bytes":
+			var s string
+			if err := json.Unmarshal(item.V, &s); err != nil {
+				return nil, fmt.Errorf("treedb: param[%d] bytes: %w", i, err)
+			}
+			b, err := base64.StdEncoding.DecodeString(s)
+			if err != nil {
+				return nil, fmt.Errorf("treedb: param[%d] invalid base64: %w", i, err)
+			}
+			out[i] = b
+		case "vec_f32":
+			var v []float32
+			if err := json.Unmarshal(item.V, &v); err != nil {
+				return nil, fmt.Errorf("treedb: param[%d] vec_f32: %w", i, err)
+			}
+			out[i] = v
+		default:
+			return nil, fmt.Errorf("treedb: param[%d] unsupported type tag %q", i, item.T)
+		}
+	}
+	return out, nil
+}
+
+func encodeSQLCell(v any) any {
+	switch x := v.(type) {
+	case nil, bool, int64, float64, string:
+		return x
+	case int:
+		return int64(x)
+	case int32:
+		return int64(x)
+	case float32:
+		return float64(x)
+	case []byte:
+		return map[string]string{
+			"t": "bytes",
+			"v": base64.StdEncoding.EncodeToString(x),
+		}
+	default:
+		return fmt.Sprint(x)
+	}
+}
+
+//export treedb_sql_exec_json
+func treedb_sql_exec_json(rawDB C.uint64_t, sqlText *C.char, paramsJSON *C.char, outJSON **C.char, outErr **C.char) C.int32_t {
+	if outJSON != nil {
+		*outJSON = nil
+	}
+	return C.int32_t(runExport(outErr, func() (int32, error) {
+		if sqlText == nil {
+			return statusErrInvalidArg, errors.New("treedb: sql is required")
+		}
+		h, err := lookupHandle[*dbHandle](rawDB)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		var paramsRaw string
+		if paramsJSON != nil {
+			paramsRaw = C.GoString(paramsJSON)
+		}
+		params, err := decodeSQLParams(paramsRaw)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		sqlDB, code, err := h.ensureSQLDB()
+		if err != nil {
+			return code, err
+		}
+		res, err := sqlDB.ExecContext(context.Background(), C.GoString(sqlText), params...)
+		if err != nil {
+			return statusErrSQL, err
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			affected = -1
+		}
+		buf, err := json.Marshal(sqlExecResultJSON{RowsAffected: affected})
+		if err != nil {
+			return statusErrInternal, err
+		}
+		writeOutCString(string(buf), outJSON)
+		return statusOK, nil
+	}))
+}
+
+//export treedb_sql_query_json
+func treedb_sql_query_json(rawDB C.uint64_t, sqlText *C.char, paramsJSON *C.char, outJSON **C.char, outErr **C.char) C.int32_t {
+	if outJSON != nil {
+		*outJSON = nil
+	}
+	return C.int32_t(runExport(outErr, func() (int32, error) {
+		if sqlText == nil {
+			return statusErrInvalidArg, errors.New("treedb: sql is required")
+		}
+		h, err := lookupHandle[*dbHandle](rawDB)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		var paramsRaw string
+		if paramsJSON != nil {
+			paramsRaw = C.GoString(paramsJSON)
+		}
+		params, err := decodeSQLParams(paramsRaw)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		sqlDB, code, err := h.ensureSQLDB()
+		if err != nil {
+			return code, err
+		}
+		rows, err := sqlDB.QueryContext(context.Background(), C.GoString(sqlText), params...)
+		if err != nil {
+			return statusErrSQL, err
+		}
+		defer func() { _ = rows.Close() }()
+
+		colTypes, err := rows.ColumnTypes()
+		if err != nil {
+			return statusErrSQL, err
+		}
+		cols := make([]sqlColumnJSON, len(colTypes))
+		for i, ct := range colTypes {
+			cols[i] = sqlColumnJSON{
+				Name: ct.Name(),
+				Type: ct.DatabaseTypeName(),
+			}
+		}
+
+		outRows := make([][]any, 0)
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		for rows.Next() {
+			if err := rows.Scan(ptrs...); err != nil {
+				return statusErrSQL, err
+			}
+			row := make([]any, len(cols))
+			for i, v := range vals {
+				row[i] = encodeSQLCell(v)
+			}
+			outRows = append(outRows, row)
+		}
+		if err := rows.Err(); err != nil {
+			return statusErrSQL, err
+		}
+		buf, err := json.Marshal(sqlQueryResultJSON{
+			Columns: cols,
+			Rows:    outRows,
+		})
+		if err != nil {
+			return statusErrInternal, err
+		}
+		writeOutCString(string(buf), outJSON)
+		return statusOK, nil
+	}))
+}

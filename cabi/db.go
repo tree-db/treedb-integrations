@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	treedb "treedb.dev"
+	"treedb.dev/collections"
 )
 
 const treedbEngineVersion = "v0.1.24"
@@ -111,6 +112,26 @@ func (h *dbHandle) getDBLocked() (*treedb.DB, error) {
 		return nil, treedb.ErrClosed
 	}
 	return h.db, nil
+}
+
+func (h *dbHandle) ensureCollectionManager() (*collections.CollectionManager, int32, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || h.db == nil {
+		return nil, statusErrClosed, treedb.ErrClosed
+	}
+	if h.mgr != nil {
+		return h.mgr, statusOK, nil
+	}
+	if h.readOnly {
+		return nil, statusErrUnsupported, errors.New("treedb: collections and SQL require a writable database in v1 (read_only=true is KV-only)")
+	}
+	backend, err := h.db.NativeSemanticBackend()
+	if err != nil {
+		return nil, statusErrUnsupported, fmt.Errorf("treedb: semantic backend unavailable: %w", err)
+	}
+	h.mgr = collections.NewCollectionManager(backend)
+	return h.mgr, statusOK, nil
 }
 
 //export treedb_abi_version

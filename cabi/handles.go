@@ -163,6 +163,13 @@ type snapshotHandle struct {
 	snap   treedb.Snapshot
 }
 
+type collectionHandle struct {
+	mu     sync.Mutex
+	closed bool
+	parent *dbHandle
+	col    *collections.Collection
+}
+
 // Handles use monotonic uint64 IDs instead of raw cgo.Handle values so
 // closed-handle semantics stay exact forever with O(1) bookkeeping memory.
 var (

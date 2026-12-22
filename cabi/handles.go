@@ -9,6 +9,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"math"
 	"runtime/cgo"
 	"strings"
 	"sync"
@@ -93,11 +94,14 @@ func runExport(outErr **C.char, fn func() (int32, error)) (code int32) {
 	return c
 }
 
-func cBytesSlice(ptr *C.uint8_t, n C.size_t) []byte {
+func cBytesSlice(ptr *C.uint8_t, n C.size_t) ([]byte, error) {
 	if ptr == nil || n == 0 {
-		return nil
+		return nil, nil
 	}
-	return C.GoBytes(unsafePtr(ptr), C.int(n))
+	if uint64(n) > math.MaxInt32 {
+		return nil, fmt.Errorf("treedb: buffer length %d exceeds maximum %d", uint64(n), math.MaxInt32)
+	}
+	return C.GoBytes(unsafePtr(ptr), C.int(n)), nil
 }
 
 func writeOutBytes(data []byte, outPtr **C.uint8_t, outLen *C.size_t) {

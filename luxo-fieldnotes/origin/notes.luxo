@@ -1,0 +1,104 @@
+model Account @noTime @withAuth(stores: [id, email]) {
+  id: UUID @id @auto
+  email: String @unique
+  password: String @hidden @hash
+}
+
+model Notebook @noTime {
+  id: Int @serial
+  ownerId: UUID @filterable
+  name: String
+  color: String = "#256448"
+  notes: [Note] @by(notebookId, id)
+}
+
+model Note @noTime {
+  id: Int @serial
+  ownerId: UUID @filterable
+  notebookId: Int @filterable
+  notebook: Notebook? @by(id, notebookId)
+  title: String @filterable
+  body: String = ""
+  done: Boolean = false @filterable
+  pinned: Boolean = false @filterable
+}
+
+error InvalidCredentials { code: 401 message: "Invalid email or password" }
+error InvalidPassword { code: 422 message: "Password must have at least 8 characters and at most 72 UTF-8 bytes" }
+error NotFoundError { code: 404 message: "Resource not found" }
+
+type AccountInfo {
+  id: UUID
+  email: String
+}
+
+type AuthResult {
+  token: String
+  account: AccountInfo
+}
+
+api registerAccount(email: String, password: String): AuthResult {
+  (password.length <= 72 && password.matches("(?s)^.{8,}$")) ?: throw InvalidPassword
+  val account = Account.create(email: email, password: password)
+  val token = account.createToken()
+  return AuthResult {
+    token: token,
+    account: AccountInfo { id: account.id, email: account.email }
+  }
+}
+
+api signIn(email: String, password: String): AuthResult {
+  val account = Account.where(it.email == email).first() ?: throw InvalidCredentials
+  account.verifyPassword(plain: password) ?: throw InvalidCredentials
+  val token = account.createToken()
+  return AuthResult {
+    token: token,
+    account: AccountInfo { id: account.id, email: account.email }
+  }
+}
+
+api me(): AccountInfo @auth {
+  return AccountInfo { id: my.id, email: my.email }
+}
+
+api createNotebook(name: String, color: String): Notebook @auth {
+  return Notebook.create(ownerId: my.id, name: name, color: color)
+}
+
+api listNotebooks(): [Notebook] @auth {
+  return Notebook.where(it.ownerId == my.id).all()
+}
+
+api deleteNotebook(notebookId: Int): Boolean @auth {
+  val nb = Notebook.where(it.id == notebookId && it.ownerId == my.id).first() ?: throw NotFoundError
+  Note.where(it.notebookId == nb.id && it.ownerId == my.id).delete()
+  Notebook.where(it.id == nb.id && it.ownerId == my.id).delete()
+  return true
+}
+
+api createNote(notebookId: Int, title: String, body: String, pinned: Boolean): Note @auth {
+  val nb = Notebook.where(it.id == notebookId && it.ownerId == my.id).first() ?: throw NotFoundError
+  return Note.create(ownerId: my.id, notebookId: nb.id, title: title, body: body, done: false, pinned: pinned)
+}
+
+api listNotes(): [Note] @auth {
+  return Note.where(it.ownerId == my.id).all()
+}
+
+api toggleNote(noteId: Int, done: Boolean): Note @auth {
+  val existing = Note.where(it.id == noteId && it.ownerId == my.id).first() ?: throw NotFoundError
+  existing.update(done: done)
+  return Note.where(it.id == noteId && it.ownerId == my.id).first() ?: throw NotFoundError
+}
+
+api togglePin(noteId: Int, pinned: Boolean): Note @auth {
+  val existing = Note.where(it.id == noteId && it.ownerId == my.id).first() ?: throw NotFoundError
+  existing.update(pinned: pinned)
+  return Note.where(it.id == noteId && it.ownerId == my.id).first() ?: throw NotFoundError
+}
+
+api deleteNote(noteId: Int): Boolean @auth {
+  val existing = Note.where(it.id == noteId && it.ownerId == my.id).first() ?: throw NotFoundError
+  Note.where(it.id == existing.id && it.ownerId == my.id).delete()
+  return true
+}

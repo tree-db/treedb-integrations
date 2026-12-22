@@ -1,0 +1,20 @@
+[package]
+name = "treedb-embedded"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Safe idiomatic Rust bindings for embedded TreeDB (local directory, zero server)"
+repository = "https://github.com/tree-db/treedb-integrations"
+
+[lib]
+name = "treedb_embedded"
+path = "src/lib.rs"
+
+[dependencies]
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+treedb-sys = { path = "../treedb-sys" }
+
+[dev-dependencies]
+tempfile = "3"

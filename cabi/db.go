@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	stdsql "database/sql"
@@ -45,6 +46,18 @@ func openDBFromJSON(raw string) (*dbHandle, int32, error) {
 	}
 	if cfg.AllowCopyFromFile && len(cfg.CopyFromRoots) == 0 {
 		return nil, statusErrInvalidArg, errors.New("treedb: allow_copy_from_file requires non-empty copy_from_roots")
+	}
+	copyFromRoots := make([]string, 0, len(cfg.CopyFromRoots))
+	for _, root := range cfg.CopyFromRoots {
+		if strings.TrimSpace(root) == "" {
+			copyFromRoots = append(copyFromRoots, root)
+			continue
+		}
+		absRoot, err := filepath.Abs(root)
+		if err != nil {
+			return nil, statusErrInvalidArg, fmt.Errorf("treedb: invalid copy_from_roots entry %q: %w", root, err)
+		}
+		copyFromRoots = append(copyFromRoots, absRoot)
 	}
 
 	profRaw := strings.TrimSpace(cfg.Profile)
@@ -81,7 +94,7 @@ func openDBFromJSON(raw string) (*dbHandle, int32, error) {
 	return &dbHandle{
 		readOnly:          cfg.ReadOnly,
 		allowCopyFromFile: cfg.AllowCopyFromFile,
-		copyFromRoots:     append([]string(nil), cfg.CopyFromRoots...),
+		copyFromRoots:     copyFromRoots,
 		db:                database,
 	}, statusOK, nil
 }

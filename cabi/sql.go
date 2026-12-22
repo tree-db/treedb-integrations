@@ -158,25 +158,29 @@ func encodeSQLCell(v any) any {
 	}
 }
 
-func nextSQLKeyword(s string) (kw, rest string) {
+func skipSQLSpaceAndComments(s string) string {
 	for {
-		s = strings.TrimLeft(s, " \t\r\n;")
+		s = strings.TrimLeft(s, " \t\r\n\f\v")
 		if strings.HasPrefix(s, "--") {
 			if idx := strings.IndexByte(s, '\n'); idx >= 0 {
 				s = s[idx+1:]
 				continue
 			}
-			return "", ""
+			return ""
 		}
 		if strings.HasPrefix(s, "/*") {
 			if idx := strings.Index(s[2:], "*/"); idx >= 0 {
 				s = s[idx+4:]
 				continue
 			}
-			return "", ""
+			return ""
 		}
-		break
+		return s
 	}
+}
+
+func nextSQLKeyword(s string) (kw, rest string) {
+	s = skipSQLSpaceAndComments(s)
 	if s == "" {
 		return "", ""
 	}
@@ -195,14 +199,66 @@ func nextSQLKeyword(s string) (kw, rest string) {
 	return strings.ToUpper(s[:end]), s[end:]
 }
 
+func splitSQLStatements(s string) []string {
+	var stmts []string
+	start := 0
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == '\'' || ch == '"' {
+			quote := ch
+			i++
+			for i < len(s) {
+				if s[i] == quote {
+					if i+1 < len(s) && s[i+1] == quote {
+						i += 2
+						continue
+					}
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if ch == '-' && i+1 < len(s) && s[i+1] == '-' {
+			i += 2
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if ch == '/' && i+1 < len(s) && s[i+1] == '*' {
+			i += 2
+			for i+1 < len(s) && !(s[i] == '*' && s[i+1] == '/') {
+				i++
+			}
+			i++
+			continue
+		}
+		if ch == ';' {
+			if stmt := strings.TrimSpace(s[start:i]); stmt != "" {
+				stmts = append(stmts, stmt)
+			}
+			start = i + 1
+		}
+	}
+	if tail := strings.TrimSpace(s[start:]); tail != "" {
+		stmts = append(stmts, tail)
+	}
+	return stmts
+}
+
 func isStandaloneTxControl(sqlText string) bool {
-	first, rest := nextSQLKeyword(sqlText)
-	switch first {
-	case "BEGIN", "COMMIT", "ROLLBACK", "END":
-		return true
-	case "START":
-		second, _ := nextSQLKeyword(rest)
-		return second == "TRANSACTION"
+	for _, stmt := range splitSQLStatements(sqlText) {
+		first, rest := nextSQLKeyword(stmt)
+		switch first {
+		case "BEGIN", "COMMIT", "ROLLBACK", "END":
+			return true
+		case "START":
+			second, _ := nextSQLKeyword(rest)
+			if second == "TRANSACTION" {
+				return true
+			}
+		}
 	}
 	return false
 }

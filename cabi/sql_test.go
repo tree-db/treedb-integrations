@@ -45,12 +45,17 @@ func TestCABI_SQLParamQueryAndCopyFromRoot(t *testing.T) {
 	}
 
 	// Standalone transaction control detection (pooled SQL calls must reject).
-	for _, stmt := range []string{"BEGIN", "  begin; ", "BEGIN/*c*/", "BEGIN--c", "-- note\nSTART TRANSACTION", "START/*c*/TRANSACTION", "/* c */ COMMIT", "ROLLBACK", "END;"} {
+	for _, stmt := range []string{
+		"BEGIN", "  begin; ", "\fBEGIN", "\vBEGIN", "BEGIN/*c*/", "BEGIN--c",
+		"-- note\nSTART TRANSACTION", "START/*c*/TRANSACTION", "/* c */ COMMIT", "ROLLBACK", "END;",
+		"INSERT INTO t VALUES (1); BEGIN; INSERT INTO t VALUES (2)",
+		"SELECT 'a;b'; ROLLBACK",
+	} {
 		if !isStandaloneTxControl(stmt) {
 			t.Fatalf("isStandaloneTxControl(%q) = false, want true", stmt)
 		}
 	}
-	for _, stmt := range []string{"SELECT 1", "INSERT INTO t VALUES (1)", "SELECT 'BEGIN'"} {
+	for _, stmt := range []string{"SELECT 1", "INSERT INTO t VALUES (1)", "SELECT 'BEGIN'", "SELECT 'a; BEGIN'"} {
 		if isStandaloneTxControl(stmt) {
 			t.Fatalf("isStandaloneTxControl(%q) = true, want false", stmt)
 		}

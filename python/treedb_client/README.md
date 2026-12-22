@@ -1,5 +1,7 @@
 # TreeDB Python client (pre-alpha)
 
+> **Looking for embedded local-file access (no server)?** Use [`treedb-embedded`](../treedb/README.md) (`import treedb`) instead.
+
 This package is a small synchronous Python client for TreeDB's pre-alpha
 HTTP/JSON document service, with optional native typed transport. It is intended
 to be the shared base used by a later `treedb-haystack` package, but **does not

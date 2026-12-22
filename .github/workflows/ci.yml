@@ -52,3 +52,70 @@ jobs:
         with:
           path: ~/.cache/go-build
           key: gobuild-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ github.job }}-${{ github.sha }}
+
+  cabi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-cabi-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('cabi/go.sum') }}
+          restore-keys: |
+            gomod-cabi-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+      - name: Vet, race test, build c-shared & C smoke
+        run: |
+          cd cabi
+          CGO_ENABLED=1 go vet -trimpath ./...
+          CGO_ENABLED=1 go test -race -count=1 -v ./...
+          CGO_ENABLED=1 ./build.sh ./dist
+          gcc -Wall -Wextra -Werror -I./dist testdata/smoke.c -L./dist -ltreedb -Wl,-rpath,"$PWD/dist" -o /tmp/cabi_smoke
+          TMPDB=$(mktemp -d)
+          /tmp/cabi_smoke "$TMPDB"
+          rm -rf "$TMPDB" /tmp/cabi_smoke
+
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build cabi and test Rust workspace
+        run: |
+          cabi/build.sh cabi/dist
+          cd rust
+          TREEDB_CABI_DIR="$PWD/../cabi/dist" LD_LIBRARY_PATH="$PWD/../cabi/dist" cargo test --workspace
+          TREEDB_CABI_DIR="$PWD/../cabi/dist" LD_LIBRARY_PATH="$PWD/../cabi/dist" cargo run --example embedded_quickstart
+
+  python-embedded:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build cabi, build wheel, and run pytest
+        run: |
+          cabi/build.sh cabi/dist
+          python3 -m venv /tmp/py-venv
+          source /tmp/py-venv/bin/activate
+          python -m pip install --upgrade pip maturin pytest patchelf
+          cd python/treedb
+          TREEDB_CABI_DIR="$PWD/../../cabi/dist" LD_LIBRARY_PATH="$PWD/../../cabi/dist" maturin develop --release
+          LD_LIBRARY_PATH="$PWD/../../cabi/dist" pytest -v

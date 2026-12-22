@@ -14,5 +14,5 @@ case "$UNAME_S" in
   *)       LIB_NAME="libtreedb.so" ;;
 esac
 
-CGO_ENABLED=1 go build -trimpath -buildmode=c-shared -o "${OUT_DIR}/${LIB_NAME}" .
+CGO_ENABLED=1 go build -trimpath -buildvcs=false -buildmode=c-shared -o "${OUT_DIR}/${LIB_NAME}" .
 echo "Built ${OUT_DIR}/${LIB_NAME} and ${OUT_DIR}/libtreedb.h"

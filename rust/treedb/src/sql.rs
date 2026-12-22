@@ -115,13 +115,31 @@ fn decode_value(v: Value, col_type: &str) -> Result<SqlValue> {
         }
         Value::String(s) => Ok(SqlValue::String(s)),
         Value::Object(map) => {
-            if map.get("t").and_then(Value::as_str) == Some("bytes") {
-                if let Some(enc) = map.get("v").and_then(Value::as_str) {
-                    let bytes = BASE64
-                        .decode(enc)
-                        .map_err(|e| Error::invalid_arg(format!("invalid base64 cell: {e}")))?;
-                    return Ok(SqlValue::Bytes(bytes));
+            match map.get("t").and_then(Value::as_str) {
+                Some("bytes") => {
+                    if let Some(enc) = map.get("v").and_then(Value::as_str) {
+                        let bytes = BASE64
+                            .decode(enc)
+                            .map_err(|e| Error::invalid_arg(format!("invalid base64 cell: {e}")))?;
+                        return Ok(SqlValue::Bytes(bytes));
+                    }
                 }
+                Some("float") => {
+                    if let Some(tag) = map.get("v").and_then(Value::as_str) {
+                        let f = match tag {
+                            "NaN" => f64::NAN,
+                            "Inf" => f64::INFINITY,
+                            "-Inf" => f64::NEG_INFINITY,
+                            other => {
+                                return Err(Error::invalid_arg(format!(
+                                    "unsupported tagged float value {other:?}"
+                                )))
+                            }
+                        };
+                        return Ok(SqlValue::Float64(f));
+                    }
+                }
+                _ => {}
             }
             Ok(SqlValue::String(Value::Object(map).to_string()))
         }
@@ -186,5 +204,28 @@ impl Database {
             columns: wire.columns,
             rows,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn decodes_tagged_non_finite_floats() {
+        match decode_value(json!({"t": "float", "v": "NaN"}), "DOUBLE").unwrap() {
+            SqlValue::Float64(f) => assert!(f.is_nan()),
+            other => panic!("expected Float64(NaN), got {other:?}"),
+        }
+        match decode_value(json!({"t": "float", "v": "Inf"}), "DOUBLE").unwrap() {
+            SqlValue::Float64(f) => assert!(f.is_infinite() && f.is_sign_positive()),
+            other => panic!("expected Float64(Inf), got {other:?}"),
+        }
+        match decode_value(json!({"t": "float", "v": "-Inf"}), "DOUBLE").unwrap() {
+            SqlValue::Float64(f) => assert!(f.is_infinite() && f.is_sign_negative()),
+            other => panic!("expected Float64(-Inf), got {other:?}"),
+        }
+        assert!(decode_value(json!({"t": "float", "v": "bogus"}), "DOUBLE").is_err());
     }
 }

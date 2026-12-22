@@ -21,7 +21,11 @@ import (
 	tdsql "treedb.dev/sql"
 )
 
-const treedbEngineVersion = "v0.1.24"
+const (
+	treedbEngineVersion             = "v0.1.24"
+	defaultColumnarMaxScanDocs      = int64(1 << 40)
+	defaultColumnarMaxMemoryBytes   = int64(8 << 30)
+)
 
 var engineVersionCStr = C.CString(treedbEngineVersion)
 
@@ -34,6 +38,8 @@ type openOptionsJSON struct {
 	ReadOnly          bool     `json:"read_only"`
 	AllowCopyFromFile bool     `json:"allow_copy_from_file"`
 	CopyFromRoots     []string `json:"copy_from_roots"`
+	MaxScanDocs       int64    `json:"max_scan_docs,omitempty"`
+	MaxMemoryBytes    int64    `json:"max_memory_bytes,omitempty"`
 }
 
 func openDBFromJSON(raw string) (*dbHandle, int32, error) {
@@ -44,6 +50,12 @@ func openDBFromJSON(raw string) (*dbHandle, int32, error) {
 	dir := strings.TrimSpace(cfg.Dir)
 	if dir == "" {
 		return nil, statusErrInvalidArg, errors.New("treedb: open option 'dir' is required")
+	}
+	if cfg.MaxScanDocs < 0 {
+		return nil, statusErrInvalidArg, errors.New("treedb: max_scan_docs must be >= 0")
+	}
+	if cfg.MaxMemoryBytes < 0 {
+		return nil, statusErrInvalidArg, errors.New("treedb: max_memory_bytes must be >= 0")
 	}
 	if cfg.AllowCopyFromFile && len(cfg.CopyFromRoots) == 0 {
 		return nil, statusErrInvalidArg, errors.New("treedb: allow_copy_from_file requires non-empty copy_from_roots")
@@ -94,6 +106,9 @@ func openDBFromJSON(raw string) (*dbHandle, int32, error) {
 		}
 		return &dbHandle{
 			readOnly:          false,
+			columnar:          true,
+			maxScanDocs:       cfg.MaxScanDocs,
+			maxMemoryBytes:    cfg.MaxMemoryBytes,
 			allowCopyFromFile: cfg.AllowCopyFromFile,
 			copyFromRoots:     copyFromRoots,
 			backend:           backend,
@@ -111,6 +126,8 @@ func openDBFromJSON(raw string) (*dbHandle, int32, error) {
 	}
 	h := &dbHandle{
 		readOnly:          cfg.ReadOnly,
+		maxScanDocs:       cfg.MaxScanDocs,
+		maxMemoryBytes:    cfg.MaxMemoryBytes,
 		allowCopyFromFile: cfg.AllowCopyFromFile,
 		copyFromRoots:     copyFromRoots,
 		db:                database,
@@ -212,6 +229,20 @@ func (h *dbHandle) ensureSQLDB() (*stdsql.DB, int32, error) {
 	var opts []tdsql.Option
 	if h.allowCopyFromFile {
 		opts = append(opts, tdsql.WithAllowCopyFromFile(true), tdsql.WithCopyFromRoots(h.copyFromRoots))
+	}
+	maxScanDocs := h.maxScanDocs
+	if maxScanDocs == 0 && h.columnar {
+		maxScanDocs = defaultColumnarMaxScanDocs
+	}
+	if maxScanDocs > 0 {
+		opts = append(opts, tdsql.WithMaxScanDocs(maxScanDocs))
+	}
+	maxMemoryBytes := h.maxMemoryBytes
+	if maxMemoryBytes == 0 && h.columnar {
+		maxMemoryBytes = defaultColumnarMaxMemoryBytes
+	}
+	if maxMemoryBytes > 0 {
+		opts = append(opts, tdsql.WithMaxMemoryBytes(maxMemoryBytes))
 	}
 	h.sqlDB = tdsql.OpenDB(mgr, opts...)
 	return h.sqlDB, statusOK, nil

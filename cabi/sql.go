@@ -9,10 +9,12 @@ import "C"
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -124,14 +126,25 @@ func decodeSQLParams(raw string) ([]any, error) {
 
 func encodeSQLCell(v any) any {
 	switch x := v.(type) {
-	case nil, bool, int64, float64, string:
+	case nil, bool, int64, string:
+		return x
+	case float64:
+		if math.IsNaN(x) {
+			return map[string]string{"t": "float", "v": "NaN"}
+		}
+		if math.IsInf(x, 1) {
+			return map[string]string{"t": "float", "v": "Inf"}
+		}
+		if math.IsInf(x, -1) {
+			return map[string]string{"t": "float", "v": "-Inf"}
+		}
 		return x
 	case int:
 		return int64(x)
 	case int32:
 		return int64(x)
 	case float32:
-		return float64(x)
+		return encodeSQLCell(float64(x))
 	case []byte:
 		return map[string]string{
 			"t": "bytes",
@@ -140,6 +153,18 @@ func encodeSQLCell(v any) any {
 	default:
 		return fmt.Sprint(x)
 	}
+}
+
+func (h *dbHandle) withSQLDB(fn func(*sql.DB) (int32, error)) (int32, error) {
+	if _, code, err := h.ensureSQLDB(); err != nil {
+		return code, err
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.closed || h.db == nil || h.sqlDB == nil {
+		return statusErrClosed, errors.New("treedb: database is closed")
+	}
+	return fn(h.sqlDB)
 }
 
 //export treedb_sql_exec_json
@@ -153,6 +178,9 @@ func treedb_sql_exec_json(rawDB C.uint64_t, sqlText *C.char, paramsJSON *C.char,
 		}
 		h, err := lookupHandle[*dbHandle](rawDB)
 		if err != nil {
+			if err.Error() == "treedb: closed handle" || strings.Contains(strings.ToLower(err.Error()), "closed") {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		var paramsRaw string
@@ -163,24 +191,22 @@ func treedb_sql_exec_json(rawDB C.uint64_t, sqlText *C.char, paramsJSON *C.char,
 		if err != nil {
 			return statusErrInvalidArg, err
 		}
-		sqlDB, code, err := h.ensureSQLDB()
-		if err != nil {
-			return code, err
-		}
-		res, err := sqlDB.ExecContext(context.Background(), C.GoString(sqlText), params...)
-		if err != nil {
-			return statusErrSQL, err
-		}
-		affected, err := res.RowsAffected()
-		if err != nil {
-			affected = -1
-		}
-		buf, err := json.Marshal(sqlExecResultJSON{RowsAffected: affected})
-		if err != nil {
-			return statusErrInternal, err
-		}
-		writeOutCString(string(buf), outJSON)
-		return statusOK, nil
+		return h.withSQLDB(func(sqlDB *sql.DB) (int32, error) {
+			res, err := sqlDB.ExecContext(context.Background(), C.GoString(sqlText), params...)
+			if err != nil {
+				return statusErrSQL, err
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				affected = -1
+			}
+			buf, err := json.Marshal(sqlExecResultJSON{RowsAffected: affected})
+			if err != nil {
+				return statusErrInternal, err
+			}
+			writeOutCString(string(buf), outJSON)
+			return statusOK, nil
+		})
 	}))
 }
 
@@ -195,6 +221,9 @@ func treedb_sql_query_json(rawDB C.uint64_t, sqlText *C.char, paramsJSON *C.char
 		}
 		h, err := lookupHandle[*dbHandle](rawDB)
 		if err != nil {
+			if err.Error() == "treedb: closed handle" || strings.Contains(strings.ToLower(err.Error()), "closed") {
+				return statusErrClosed, err
+			}
 			return statusErrInvalidArg, err
 		}
 		var paramsRaw string
@@ -205,55 +234,53 @@ func treedb_sql_query_json(rawDB C.uint64_t, sqlText *C.char, paramsJSON *C.char
 		if err != nil {
 			return statusErrInvalidArg, err
 		}
-		sqlDB, code, err := h.ensureSQLDB()
-		if err != nil {
-			return code, err
-		}
-		rows, err := sqlDB.QueryContext(context.Background(), C.GoString(sqlText), params...)
-		if err != nil {
-			return statusErrSQL, err
-		}
-		defer func() { _ = rows.Close() }()
-
-		colTypes, err := rows.ColumnTypes()
-		if err != nil {
-			return statusErrSQL, err
-		}
-		cols := make([]sqlColumnJSON, len(colTypes))
-		for i, ct := range colTypes {
-			cols[i] = sqlColumnJSON{
-				Name: ct.Name(),
-				Type: ct.DatabaseTypeName(),
-			}
-		}
-
-		outRows := make([][]any, 0)
-		vals := make([]any, len(cols))
-		ptrs := make([]any, len(cols))
-		for i := range vals {
-			ptrs[i] = &vals[i]
-		}
-		for rows.Next() {
-			if err := rows.Scan(ptrs...); err != nil {
+		return h.withSQLDB(func(sqlDB *sql.DB) (int32, error) {
+			rows, err := sqlDB.QueryContext(context.Background(), C.GoString(sqlText), params...)
+			if err != nil {
 				return statusErrSQL, err
 			}
-			row := make([]any, len(cols))
-			for i, v := range vals {
-				row[i] = encodeSQLCell(v)
+			defer func() { _ = rows.Close() }()
+
+			colTypes, err := rows.ColumnTypes()
+			if err != nil {
+				return statusErrSQL, err
 			}
-			outRows = append(outRows, row)
-		}
-		if err := rows.Err(); err != nil {
-			return statusErrSQL, err
-		}
-		buf, err := json.Marshal(sqlQueryResultJSON{
-			Columns: cols,
-			Rows:    outRows,
+			cols := make([]sqlColumnJSON, len(colTypes))
+			for i, ct := range colTypes {
+				cols[i] = sqlColumnJSON{
+					Name: ct.Name(),
+					Type: ct.DatabaseTypeName(),
+				}
+			}
+
+			outRows := make([][]any, 0)
+			vals := make([]any, len(cols))
+			ptrs := make([]any, len(cols))
+			for i := range vals {
+				ptrs[i] = &vals[i]
+			}
+			for rows.Next() {
+				if err := rows.Scan(ptrs...); err != nil {
+					return statusErrSQL, err
+				}
+				row := make([]any, len(cols))
+				for i, v := range vals {
+					row[i] = encodeSQLCell(v)
+				}
+				outRows = append(outRows, row)
+			}
+			if err := rows.Err(); err != nil {
+				return statusErrSQL, err
+			}
+			buf, err := json.Marshal(sqlQueryResultJSON{
+				Columns: cols,
+				Rows:    outRows,
+			})
+			if err != nil {
+				return statusErrInternal, err
+			}
+			writeOutCString(string(buf), outJSON)
+			return statusOK, nil
 		})
-		if err != nil {
-			return statusErrInternal, err
-		}
-		writeOutCString(string(buf), outJSON)
-		return statusOK, nil
 	}))
 }

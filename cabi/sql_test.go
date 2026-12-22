@@ -77,13 +77,28 @@ func TestCABI_SQLParamQueryAndCopyFromRoot(t *testing.T) {
 		t.Fatalf("SELECT COUNT: cnt=%d err=%v", cnt, err)
 	}
 
-	// COPY FROM outside trusted root must fail.
+	// COPY FROM inside trusted root must succeed.
+	insideFile := filepath.Join(trustedDir, "good.jsonl")
+	if err := os.WriteFile(insideFile, []byte("{\"_id\":\"good\",\"ts\":20,\"service\":\"web\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `COPY events FROM '`+insideFile+`' WITH (FORMAT jsonl)`); err != nil {
+		t.Fatalf("COPY FROM inside trusted root failed: %v", err)
+	}
+	if err := sqlDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM events`).Scan(&cnt); err != nil || cnt != 2 {
+		t.Fatalf("after in-root COPY: cnt=%d err=%v, want 2", cnt, err)
+	}
+
+	// COPY FROM outside trusted root must fail without inserting a row.
 	outsideFile := filepath.Join(untrustedDir, "bad.jsonl")
 	if err := os.WriteFile(outsideFile, []byte("{\"_id\":\"bad\",\"ts\":1,\"service\":\"x\"}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := sqlDB.ExecContext(ctx, `COPY events FROM '`+outsideFile+`' WITH (FORMAT jsonl)`); err == nil {
 		t.Fatal("expected COPY FROM outside trusted root to fail")
+	}
+	if err := sqlDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM events`).Scan(&cnt); err != nil || cnt != 2 {
+		t.Fatalf("after out-of-root COPY: cnt=%d err=%v, want 2", cnt, err)
 	}
 
 	if err := h.close(); err != nil {
@@ -101,7 +116,7 @@ func TestCABI_SQLParamQueryAndCopyFromRoot(t *testing.T) {
 		t.Fatalf("ensureSQLDB reopen: %v", err)
 	}
 	cnt = 0
-	if err := sqlDB2.QueryRowContext(ctx, `SELECT COUNT(*) FROM events`).Scan(&cnt); err != nil || cnt != 1 {
-		t.Fatalf("reopen SELECT COUNT: cnt=%d err=%v", cnt, err)
+	if err := sqlDB2.QueryRowContext(ctx, `SELECT COUNT(*) FROM events`).Scan(&cnt); err != nil || cnt != 2 {
+		t.Fatalf("reopen SELECT COUNT: cnt=%d err=%v, want 2", cnt, err)
 	}
 }

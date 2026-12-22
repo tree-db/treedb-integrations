@@ -31,7 +31,11 @@ func treedb_kv_get(rawDB C.uint64_t, key *C.uint8_t, keyLen C.size_t, outVal **C
 		if err != nil {
 			return statusErrClosed, err
 		}
-		val, err := db.Get(cBytesSlice(key, keyLen))
+		k, err := cBytesSlice(key, keyLen)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		val, err := db.Get(k)
 		if err != nil {
 			return mapGoErr(err), err
 		}
@@ -60,7 +64,11 @@ func treedb_kv_has(rawDB C.uint64_t, key *C.uint8_t, keyLen C.size_t, outExists 
 		if err != nil {
 			return statusErrClosed, err
 		}
-		exists, err := db.Has(cBytesSlice(key, keyLen))
+		k, err := cBytesSlice(key, keyLen)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		exists, err := db.Has(k)
 		if err != nil {
 			return mapGoErr(err), err
 		}
@@ -84,7 +92,15 @@ func treedb_kv_set(rawDB C.uint64_t, key *C.uint8_t, keyLen C.size_t, val *C.uin
 		if err != nil {
 			return statusErrClosed, err
 		}
-		if err := db.Set(cBytesSlice(key, keyLen), cBytesSlice(val, valLen)); err != nil {
+		k, err := cBytesSlice(key, keyLen)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		v, err := cBytesSlice(val, valLen)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		if err := db.Set(k, v); err != nil {
 			return mapGoErr(err), err
 		}
 		return statusOK, nil
@@ -104,7 +120,15 @@ func treedb_kv_set_sync(rawDB C.uint64_t, key *C.uint8_t, keyLen C.size_t, val *
 		if err != nil {
 			return statusErrClosed, err
 		}
-		if err := db.SetSync(cBytesSlice(key, keyLen), cBytesSlice(val, valLen)); err != nil {
+		k, err := cBytesSlice(key, keyLen)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		v, err := cBytesSlice(val, valLen)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		if err := db.SetSync(k, v); err != nil {
 			return mapGoErr(err), err
 		}
 		return statusOK, nil
@@ -124,7 +148,11 @@ func treedb_kv_delete(rawDB C.uint64_t, key *C.uint8_t, keyLen C.size_t, outErr 
 		if err != nil {
 			return statusErrClosed, err
 		}
-		if err := db.Delete(cBytesSlice(key, keyLen)); err != nil {
+		k, err := cBytesSlice(key, keyLen)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		if err := db.Delete(k); err != nil {
 			return mapGoErr(err), err
 		}
 		return statusOK, nil
@@ -144,7 +172,11 @@ func treedb_kv_delete_sync(rawDB C.uint64_t, key *C.uint8_t, keyLen C.size_t, ou
 		if err != nil {
 			return statusErrClosed, err
 		}
-		if err := db.DeleteSync(cBytesSlice(key, keyLen)); err != nil {
+		k, err := cBytesSlice(key, keyLen)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		if err := db.DeleteSync(k); err != nil {
 			return mapGoErr(err), err
 		}
 		return statusOK, nil
@@ -198,7 +230,15 @@ func treedb_batch_set(rawBatch C.uint64_t, key *C.uint8_t, keyLen C.size_t, val 
 		if _, err := bh.parent.getDBLocked(); err != nil {
 			return statusErrClosed, err
 		}
-		if err := bh.batch.Set(cBytesSlice(key, keyLen), cBytesSlice(val, valLen)); err != nil {
+		k, err := cBytesSlice(key, keyLen)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		v, err := cBytesSlice(val, valLen)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		if err := bh.batch.Set(k, v); err != nil {
 			return mapGoErr(err), err
 		}
 		return statusOK, nil
@@ -225,7 +265,11 @@ func treedb_batch_delete(rawBatch C.uint64_t, key *C.uint8_t, keyLen C.size_t, o
 		if _, err := bh.parent.getDBLocked(); err != nil {
 			return statusErrClosed, err
 		}
-		if err := bh.batch.Delete(cBytesSlice(key, keyLen)); err != nil {
+		k, err := cBytesSlice(key, keyLen)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		if err := bh.batch.Delete(k); err != nil {
 			return mapGoErr(err), err
 		}
 		return statusOK, nil
@@ -338,8 +382,14 @@ func treedb_iter_new(rawDB C.uint64_t, start *C.uint8_t, startLen C.size_t, end 
 		if err != nil {
 			return statusErrClosed, err
 		}
-		s := cBytesSlice(start, startLen)
-		e := cBytesSlice(end, endLen)
+		s, err := cBytesSlice(start, startLen)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		e, err := cBytesSlice(end, endLen)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
 		var it treedb.Iterator
 		if reverse != 0 {
 			it, err = db.ReverseIterator(s, e)
@@ -564,7 +614,11 @@ func treedb_snapshot_get(rawSnap C.uint64_t, key *C.uint8_t, keyLen C.size_t, ou
 		if _, err := sh.parent.getDBLocked(); err != nil {
 			return statusErrClosed, err
 		}
-		val, err := sh.snap.Get(cBytesSlice(key, keyLen))
+		k, err := cBytesSlice(key, keyLen)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		val, err := sh.snap.Get(k)
 		if err != nil {
 			return mapGoErr(err), err
 		}
@@ -597,8 +651,14 @@ func treedb_snapshot_iter_new(rawSnap C.uint64_t, start *C.uint8_t, startLen C.s
 		if sh.closed || sh.snap == nil {
 			return statusErrClosed, treedb.ErrClosed
 		}
-		s := cBytesSlice(start, startLen)
-		e := cBytesSlice(end, endLen)
+		s, err := cBytesSlice(start, startLen)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
+		e, err := cBytesSlice(end, endLen)
+		if err != nil {
+			return statusErrInvalidArg, err
+		}
 		var it treedb.Iterator
 		if reverse != 0 {
 			it, err = sh.snap.ReverseIterator(s, e)

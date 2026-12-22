@@ -191,31 +191,55 @@
       return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
     }
 
+    let sessionGen = 0;
+
+    function resetSessionUI() {
+      notebooks = [];
+      selectedNbId = null;
+      userEmail.textContent = '';
+      userPill.style.display = 'none';
+      document.getElementById('nbCount').textContent = '0';
+      document.getElementById('nbList').innerHTML = '';
+      document.getElementById('noteNb').innerHTML = '';
+      document.getElementById('noteList').innerHTML = '';
+      document.getElementById('nbName').value = '';
+      document.getElementById('noteTitle').value = '';
+      document.getElementById('noteBody').value = '';
+      document.getElementById('notePin').checked = false;
+      showErr('');
+    }
+
     async function bootstrap() {
+      const gen = ++sessionGen;
+      resetSessionUI();
       if (!token) {
         authView.style.display = 'block';
         appView.style.display = 'none';
-        userPill.style.display = 'none';
         return;
       }
+      authView.style.display = 'none';
+      appView.style.display = 'none';
       try {
         const me = await call('me', {}, 'id,email');
+        if (gen !== sessionGen) return;
+        await refresh(gen);
+        if (gen !== sessionGen) return;
         userEmail.textContent = me.email;
         userPill.style.display = 'inline-flex';
-        authView.style.display = 'none';
         appView.style.display = 'block';
-        await refresh();
       } catch (e) {
+        if (gen !== sessionGen) return;
         token = '';
         localStorage.removeItem('fn2_token');
         bootstrap();
       }
     }
 
-    async function refresh() {
+    async function refresh(gen = sessionGen) {
       // Loads notebooks WITH nested notes relation via Luxo DataLoader (@by)
-      notebooks = await call('listNotebooks', {}, 'id,name,color,notes{id,notebookId,title,body,done,pinned}');
-      if (!Array.isArray(notebooks)) notebooks = [];
+      const next = await call('listNotebooks', {}, 'id,name,color,notes{id,notebookId,title,body,done,pinned}');
+      if (gen !== sessionGen) return;
+      notebooks = Array.isArray(next) ? next : [];
       if (selectedNbId !== null && !notebooks.some((n) => n.id === selectedNbId)) selectedNbId = null;
       render();
     }

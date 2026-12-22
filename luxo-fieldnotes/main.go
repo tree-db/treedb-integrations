@@ -117,13 +117,25 @@ func main() {
 	}
 	_ = sqlDB.Close()
 
-	// 3. Start in-process pgwire listener on loopback ephemeral port
+	// 3. Start in-process pgwire listener on a private Unix domain socket
+	sockDir, err := os.MkdirTemp("", "fieldnotes-pg-*")
+	if err != nil {
+		log.Fatalf("mkdir pgwire socket dir: %v", err)
+	}
+	defer func() { _ = os.RemoveAll(sockDir) }()
+	if err := os.Chmod(sockDir, 0o700); err != nil {
+		log.Fatalf("chmod pgwire socket dir: %v", err)
+	}
+	sockPath := filepath.Join(sockDir, ".s.PGSQL.5432")
 	pgSrv := pgwire.New(mgr, pgwire.Config{
 		DefaultEngine: "row",
 	})
-	pgLn, err := pgSrv.Listen("tcp", "127.0.0.1:0")
+	pgLn, err := pgSrv.Listen("unix", sockPath)
 	if err != nil {
 		log.Fatalf("pgwire listen: %v", err)
+	}
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		log.Fatalf("chmod pgwire socket: %v", err)
 	}
 	go func() {
 		if err := pgSrv.Serve(pgLn); err != nil && !errors.Is(err, net.ErrClosed) {
@@ -132,8 +144,8 @@ func main() {
 	}()
 	defer func() { _ = pgSrv.Close() }()
 
-	dsn := fmt.Sprintf("postgres://treedb:treedb@%s/postgres?sslmode=disable", pgLn.Addr().String())
-	log.Printf("embedded pgwire listening on %s (data=%s)", pgLn.Addr().String(), dataDir)
+	dsn := fmt.Sprintf("postgres://treedb:treedb@/postgres?host=%s&sslmode=disable", url.QueryEscape(sockDir))
+	log.Printf("embedded pgwire listening on unix:%s (data=%s)", sockPath, dataDir)
 
 	// 4. Start internal Luxo / Luvia server on another ephemeral loopback port
 	luviaLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -171,15 +183,20 @@ func main() {
 		log.Fatalf("register federation resolvers: %v", err)
 	}
 
+	gwErrCh := make(chan error, 1)
 	go func() {
-		if err := gw.ServeWithReadiness(Version, db.CheckReady); err != nil {
-			log.Printf("luvia stopped: %v", err)
+		if err := gw.ServeWithReadiness(Version, db.CheckReady); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			gwErrCh <- err
+			return
 		}
+		gwErrCh <- nil
 	}()
 
-	// Wait briefly for internal Luvia listener
+	// Wait for internal Luvia listener and fail fast if startup fails or times out
 	luviaURL := "http://127.0.0.1:" + luviaPort
-	waitReady(luviaURL + "/health")
+	if err := waitReady(ctx, luviaURL+"/health", gwErrCh); err != nil {
+		log.Fatalf("internal luvia gateway failed to become ready: %v", err)
+	}
 
 	// 5. Public single-port HTTP server serving embedded UI + /luvia proxy
 	target, _ := url.Parse(luviaURL)
@@ -199,21 +216,32 @@ func main() {
 		_, _ = w.Write(indexHTML)
 	})
 
+	publicLn, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		log.Fatalf("http listen %s: %v", listenAddr, err)
+	}
 	httpSrv := &http.Server{
-		Addr:    listenAddr,
 		Handler: mux,
 	}
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
+		if err := httpSrv.Shutdown(shutCtx); err != nil {
+			log.Printf("http shutdown error: %v", err)
+		}
 	}()
 
-	log.Printf("Fieldnotes v2 (single binary, embedded TreeDB + pgwire + Luxo) ready at http://%s", listenAddr)
-	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	log.Printf("Fieldnotes v2 (single binary, embedded TreeDB + pgwire + Luxo) ready at http://%s", publicLn.Addr().String())
+	if err := httpSrv.Serve(publicLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		stop()
+		<-shutdownDone
 		log.Fatalf("http server: %v", err)
 	}
+	// Wait for Shutdown() to finish draining in-flight requests before deferred DB/pgwire closes run.
+	<-shutdownDone
 }
 
 func initSchema(ctx context.Context, db *sql.DB) error {
@@ -232,20 +260,34 @@ func initSchema(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-func waitReady(url string) {
+func waitReady(ctx context.Context, rawURL string, errCh <-chan error) error {
 	client := &http.Client{Timeout: 500 * time.Millisecond}
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		resp, err := client.Get(url)
+		select {
+		case err := <-errCh:
+			if err != nil {
+				return err
+			}
+			return errors.New("gateway exited before becoming ready")
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := client.Do(req)
 		if err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
-				return
+				return nil
 			}
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	log.Printf("warning: %s did not report 200 within 10s", url)
+	return fmt.Errorf("%s did not report 200 within 10s", rawURL)
 }
 
 func envOr(key, fallback string) string {

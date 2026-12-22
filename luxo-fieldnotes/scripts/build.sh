@@ -8,12 +8,13 @@ fi
 
 LUXO_DIR="$(cd "$1" && pwd)"
 TREEDB_DIR="$(cd "$2" && pwd)"
-OUT_DIR="$3"
+mkdir -p "$3"
+OUT_DIR="$(cd "$3" && pwd)"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 WORK_DIR="$OUT_DIR/work"
 
-mkdir -p "$OUT_DIR" "$WORK_DIR/web"
+mkdir -p "$WORK_DIR/web"
 cp -r "$APP_DIR/origin" "$WORK_DIR/"
 cp "$APP_DIR/web/index.html" "$WORK_DIR/web/index.html"
 cp "$APP_DIR/main.go" "$WORK_DIR/main.go"

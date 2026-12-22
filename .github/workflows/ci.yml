@@ -115,7 +115,7 @@ jobs:
           cabi/build.sh cabi/dist
           python3 -m venv /tmp/py-venv
           source /tmp/py-venv/bin/activate
-          python -m pip install --upgrade pip maturin pytest patchelf
+          python -m pip install --upgrade pip maturin pytest pyarrow patchelf
           cd python/treedb
           TREEDB_CABI_DIR="$PWD/../../cabi/dist" LD_LIBRARY_PATH="$PWD/../../cabi/dist" maturin develop --release
           LD_LIBRARY_PATH="$PWD/../../cabi/dist" pytest -v

@@ -7,8 +7,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
 
 use treedb_embedded::{
-    Database as RustDB, IngestOptions, OpenOptions, Profile, Sizing, SqlParam, SqlValue,
-    StatusCode,
+    ColumnStoreCompactOptions, Database as RustDB, IngestOptions, OpenOptions, Profile, Sizing,
+    SqlParam, SqlValue, StatusCode,
 };
 
 create_exception!(treedb, TreeDBError, PyException);
@@ -48,8 +48,9 @@ fn parse_sizing(raw: &str) -> PyResult<Sizing> {
     match raw {
         "embedded" => Ok(Sizing::Embedded),
         "semantic" => Ok(Sizing::Semantic),
+        "columnar" => Ok(Sizing::Columnar),
         other => Err(InvalidArgumentError::new_err(format!(
-            "unsupported sizing {other:?} (expected embedded or semantic)"
+            "unsupported sizing {other:?} (expected embedded, semantic, or columnar)"
         ))),
     }
 }
@@ -384,6 +385,61 @@ impl Collection {
         d.set_item("bytes_read", res.bytes_read)?;
         d.set_item("wall_duration_ns", res.wall_duration_ns)?;
         Ok(d.into_any().unbind())
+    }
+
+    #[pyo3(signature = (
+        merge_insert_only_parts = true,
+        global_sort_merge = true,
+        typed_column_compression = "auto",
+        auto_codec_profile = "balanced",
+        target_merged_part_rows = 0,
+        max_window_workers = 0,
+        window_memory_budget_bytes = 0,
+        global_sort_merge_memory_budget_bytes = 0,
+        max_windows_per_commit = 0,
+        force = false,
+        run_asset_gc = true,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn compact_column_store(
+        &self,
+        py: Python<'_>,
+        merge_insert_only_parts: bool,
+        global_sort_merge: bool,
+        typed_column_compression: &str,
+        auto_codec_profile: &str,
+        target_merged_part_rows: i64,
+        max_window_workers: i64,
+        window_memory_budget_bytes: i64,
+        global_sort_merge_memory_budget_bytes: i64,
+        max_windows_per_commit: i64,
+        force: bool,
+        run_asset_gc: bool,
+    ) -> PyResult<PyObject> {
+        if self.closed {
+            return Err(ClosedError::new_err("collection handle is closed"));
+        }
+        let name = self.name.clone();
+        let opts = ColumnStoreCompactOptions {
+            merge_insert_only_parts,
+            target_merged_part_rows,
+            max_windows_per_commit,
+            max_window_workers,
+            window_memory_budget_bytes,
+            typed_column_compression: typed_column_compression.to_string(),
+            auto_codec_profile: auto_codec_profile.to_string(),
+            global_sort_merge,
+            global_sort_merge_memory_budget_bytes,
+            force,
+            run_asset_gc,
+        };
+        let stats_json = with_db(&self.inner, py, move |db| {
+            let col = db.collection(&name)?;
+            col.compact_column_store(&opts)
+        })?;
+        let json_mod = py.import("json")?;
+        let parsed = json_mod.call_method1("loads", (stats_json,))?;
+        Ok(parsed.unbind())
     }
 
     fn close(&mut self) {

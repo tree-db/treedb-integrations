@@ -10,7 +10,7 @@ mod ffi;
 mod kv;
 mod sql;
 
-pub use collections::{Collection, IngestOptions, IngestResult};
+pub use collections::{Collection, ColumnStoreCompactOptions, IngestOptions, IngestResult};
 pub use db::{Database, OpenOptions, Profile, Sizing};
 pub use error::{Error, Result, StatusCode};
 pub use ffi::engine_version;

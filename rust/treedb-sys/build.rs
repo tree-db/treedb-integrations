@@ -11,6 +11,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../cabi/db.go");
     println!("cargo:rerun-if-changed=../../cabi/kv.go");
     println!("cargo:rerun-if-changed=../../cabi/collections.go");
+    println!("cargo:rerun-if-changed=../../cabi/compact.go");
     println!("cargo:rerun-if-changed=../../cabi/ingest.go");
     println!("cargo:rerun-if-changed=../../cabi/sql.go");
     println!("cargo:rerun-if-changed=../../cabi/handles.go");

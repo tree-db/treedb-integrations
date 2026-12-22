@@ -1,4 +1,4 @@
-//! Raw C ABI declarations for TreeDB (`TDB_CABI_V1`, 43 exported symbols).
+//! Raw C ABI declarations for TreeDB (`TDB_CABI_V1`, 44 exported symbols).
 //! Matches `cabi/ABI.md` and the `cgo`-generated `libtreedb.h`.
 
 use std::os::raw::c_char;
@@ -205,6 +205,12 @@ extern "C" {
         col: u64,
         opts_json: *const c_char,
         out_result_json: *mut *mut c_char,
+        out_err: *mut *mut c_char,
+    ) -> i32;
+    pub fn treedb_collection_column_store_compact(
+        col: u64,
+        opts_json: *const c_char,
+        out_stats_json: *mut *mut c_char,
         out_err: *mut *mut c_char,
     ) -> i32;
 

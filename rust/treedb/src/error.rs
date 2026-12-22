@@ -40,6 +40,7 @@ pub struct Error {
     pub code: StatusCode,
     pub message: String,
     pub partial_ingest: Option<IngestResult>,
+    pub partial_compact_json: Option<String>,
 }
 
 impl Error {
@@ -48,6 +49,7 @@ impl Error {
             code,
             message: message.into(),
             partial_ingest: None,
+            partial_compact_json: None,
         }
     }
 
@@ -61,6 +63,9 @@ impl fmt::Display for Error {
         write!(f, "treedb ({:?}): {}", self.code, self.message)?;
         if let Some(ref p) = self.partial_ingest {
             write!(f, " (partial ingest: {} rows inserted)", p.rows_inserted)?;
+        }
+        if let Some(ref pc) = self.partial_compact_json {
+            write!(f, " (partial compact stats: {pc})")?;
         }
         Ok(())
     }

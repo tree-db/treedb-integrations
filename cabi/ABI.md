@@ -110,6 +110,7 @@ Every `//export` function returning `int32_t` (`treedb_status_t`) runs under `de
 | `treedb_collection_get` | `int32_t treedb_collection_get(uint64_t col, const uint8_t* id, size_t id_len, uint8_t** out_doc, size_t* out_doc_len, char** out_err)` | `ERR_NOT_FOUND` if missing |
 | `treedb_collection_delete` | `int32_t treedb_collection_delete(uint64_t col, const uint8_t* id, size_t id_len, char** out_err)` | Deletes document by ID |
 | `treedb_collection_ingest_files_json` | `int32_t treedb_collection_ingest_files_json(uint64_t col, const char* opts_json, char** out_result_json, char** out_err)` | Wraps `Collection.IngestFiles`. On error after partial commits, still populates `out_result_json` when non-zero progress occurred (caller must free it and avoid blind retry) |
+| `treedb_collection_column_store_compact` | `int32_t treedb_collection_column_store_compact(uint64_t col, const char* opts_json, char** out_stats_json, char** out_err)` | Wraps `Collection.ColumnStoreCompact` and (by default) `AdvanceColumnAssetDurableFallback` + `ColumnAssetGC`; note `cgo` emits non-`const` pointer types (`char*`) in `libtreedb.h` |
 
 ### C4 — Embedded SQL
 
@@ -136,7 +137,7 @@ Durability `profile` (validated strictly via `treedb.ParsePublicProfile`) is sep
 ```
 
 - `profile`: `"command_wal_durable"` (default), `"command_wal_relaxed"`, or `"no_wal_fast"`. Deprecated (`"durable"`, `"fast"`) and unknown (`"relaxed"`) values fail with `TREEDB_ERR_INVALID_ARG`.
-- `sizing`: `"embedded"` (default — `OptionsForEmbedded` + `MemtableWorkloadSemantic` with bounded embedded COW limits when writable) or `"semantic"` (`OptionsForSemantic`).
+- `sizing`: `"embedded"` (default — `OptionsForEmbedded` + `MemtableWorkloadSemantic` with bounded embedded COW limits when writable), `"semantic"` (`OptionsForSemantic`), or `"columnar"` (opt-in writable-only mode using `OptionsFor` + `OpenBackendWithCachedLeafLog` → `collections.NewCollectionManager(backend)`, required for `ENGINE = column`, `ColumnStoreCompact(merge_insert_only_parts=true)`, `AdvanceColumnAssetDurableFallback`, and `ColumnAssetGC` on `treedb.dev v0.1.24`). Raw KV operations (`treedb_kv_*`, `treedb_batch_*`, `treedb_iter_*`, `treedb_snapshot_*`) return `TREEDB_ERR_UNSUPPORTED` on `sizing="columnar"`.
 - `allow_copy_from_file`: defaults to `false`. Setting `allow_copy_from_file: true` with an empty `copy_from_roots` **must fail closed with `TREEDB_ERR_INVALID_ARG`** (upstream `treedb/sql` permits any readable path when roots are empty).
 
 ### Collection Metadata (`treedb_collection_create`)
@@ -177,6 +178,50 @@ Result:
   "rows_skipped": 0,
   "bytes_read": 2048,
   "wall_duration_ns": 1234567
+}
+```
+
+### Column Store Compact Options & Stats (`treedb_collection_column_store_compact`)
+
+`NULL` or empty `opts_json` is treated as `{}`. Unknown `typed_column_compression` or `auto_codec_profile` values and malformed JSON fail with `TREEDB_ERR_INVALID_ARG`. `ReadIntegrity` and `CompressionGoal` are intentionally omitted (left zero-valued in v1). When `run_asset_gc` is `true` (the default), compaction is immediately followed by `AdvanceColumnAssetDurableFallback` and `ColumnAssetGC` (`MaxStalePlanRetries: 16`); if compaction succeeded and GC fails, the call returns `TREEDB_OK` with `asset_gc_error` populated.
+
+```json
+{
+  "merge_insert_only_parts": true,
+  "target_merged_part_rows": 0,
+  "max_windows_per_commit": 0,
+  "max_window_workers": 0,
+  "window_memory_budget_bytes": 0,
+  "typed_column_compression": "auto",
+  "auto_codec_profile": "balanced",
+  "global_sort_merge": true,
+  "global_sort_merge_memory_budget_bytes": 0,
+  "force": false,
+  "run_asset_gc": true
+}
+```
+
+- `typed_column_compression`: `""` (default), `"none"`, `"snappy"`, `"lz4"`, `"zstd"`, `"auto"`, or `"minlz"`.
+- `auto_codec_profile`: `""` (default), `"balanced"`, `"speed"`, or `"density"`.
+- `global_sort_merge`: requires `merge_insert_only_parts: true` and a non-empty collection `SortKey` (otherwise upstream falls back to standard insert-only window merging).
+
+Result:
+
+```json
+{
+  "compacted": true,
+  "previous_generation": 1,
+  "new_generation": 2,
+  "parts_before": 4,
+  "parts_after": 1,
+  "mutation_parts_before": 0,
+  "mutation_parts_after": 0,
+  "rows_scanned": 1000,
+  "deleted_rows": 0,
+  "rows_compacted": 1000,
+  "physical_bytes_read": 65536,
+  "asset_gc_ran": true,
+  "asset_gc_error": ""
 }
 ```
 

@@ -43,6 +43,20 @@ class Collection:
         batch_size: int = 0,
         literal_paths: bool = False,
     ) -> dict[str, int]: ...
+    def compact_column_store(
+        self,
+        merge_insert_only_parts: bool = True,
+        global_sort_merge: bool = True,
+        typed_column_compression: str = "auto",
+        auto_codec_profile: str = "balanced",
+        target_merged_part_rows: int = 0,
+        max_window_workers: int = 0,
+        window_memory_budget_bytes: int = 0,
+        global_sort_merge_memory_budget_bytes: int = 0,
+        max_windows_per_commit: int = 0,
+        force: bool = False,
+        run_asset_gc: bool = True,
+    ) -> dict[str, Any]: ...
     def close(self) -> None: ...
     def __enter__(self) -> "Collection": ...
     def __exit__(self, exc_type: Any, exc_val: Any, tb: Any) -> bool: ...

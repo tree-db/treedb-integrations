@@ -17,6 +17,7 @@ import (
 	stdsql "database/sql"
 	treedb "treedb.dev"
 	"treedb.dev/collections"
+	backenddb "treedb.dev/engine/db"
 	tdsql "treedb.dev/sql"
 )
 
@@ -82,8 +83,25 @@ func openDBFromJSON(raw string) (*dbHandle, int32, error) {
 		}
 	case "semantic":
 		opts = treedb.OptionsForSemantic(prof, dir)
+	case "columnar":
+		if cfg.ReadOnly {
+			return nil, statusErrUnsupported, errors.New("treedb: sizing=\"columnar\" requires a writable database")
+		}
+		opts = treedb.OptionsFor(prof, dir)
+		backend, closeBackend, err := treedb.OpenBackendWithCachedLeafLog(opts)
+		if err != nil {
+			return nil, mapGoErr(err), err
+		}
+		return &dbHandle{
+			readOnly:          false,
+			allowCopyFromFile: cfg.AllowCopyFromFile,
+			copyFromRoots:     copyFromRoots,
+			backend:           backend,
+			closeBackend:      closeBackend,
+			mgr:               collections.NewCollectionManager(backend),
+		}, statusOK, nil
 	default:
-		return nil, statusErrInvalidArg, fmt.Errorf("treedb: unsupported sizing preset %q (expected embedded or semantic)", cfg.Sizing)
+		return nil, statusErrInvalidArg, fmt.Errorf("treedb: unsupported sizing preset %q (expected embedded, semantic, or columnar)", cfg.Sizing)
 	}
 	opts.ReadOnly = cfg.ReadOnly
 
@@ -127,15 +145,29 @@ func (h *dbHandle) close() error {
 		mgrErr = h.mgr.Close()
 		h.mgr = nil
 	}
+	var backendErr error
+	if h.closeBackend != nil {
+		backendErr = h.closeBackend()
+		h.closeBackend = nil
+		h.backend = nil
+	}
 	if h.db != nil {
 		dbErr = h.db.Close()
 		h.db = nil
 	}
-	return errors.Join(sqlErr, mgrErr, dbErr)
+	return errors.Join(sqlErr, mgrErr, backendErr, dbErr)
 }
 
+var errColumnarKVUnsupported = errors.New("treedb: raw KV operations are unsupported on sizing=\"columnar\" (use collections or SQL)")
+
 func (h *dbHandle) getDBLocked() (*treedb.DB, error) {
-	if h.closed || h.db == nil {
+	if h.closed {
+		return nil, treedb.ErrClosed
+	}
+	if h.db == nil {
+		if h.backend != nil {
+			return nil, errColumnarKVUnsupported
+		}
 		return nil, treedb.ErrClosed
 	}
 	return h.db, nil
@@ -144,7 +176,7 @@ func (h *dbHandle) getDBLocked() (*treedb.DB, error) {
 func (h *dbHandle) ensureCollectionManager() (*collections.CollectionManager, int32, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.closed || h.db == nil {
+	if h.closed || (h.db == nil && h.backend == nil) {
 		return nil, statusErrClosed, treedb.ErrClosed
 	}
 	if h.mgr != nil {
@@ -168,7 +200,7 @@ func (h *dbHandle) ensureSQLDB() (*stdsql.DB, int32, error) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.closed || h.db == nil {
+	if h.closed || (h.db == nil && h.backend == nil) {
 		return nil, statusErrClosed, treedb.ErrClosed
 	}
 	if h.sqlDB != nil {
@@ -247,6 +279,15 @@ func treedb_db_checkpoint(rawDB C.uint64_t, outErr **C.char) C.int32_t {
 		}
 		h.mu.RLock()
 		defer h.mu.RUnlock()
+		if h.closed {
+			return statusErrClosed, treedb.ErrClosed
+		}
+		if h.backend != nil {
+			if err := h.backend.Checkpoint(); err != nil {
+				return mapGoErr(err), err
+			}
+			return statusOK, nil
+		}
 		db, err := h.getDBLocked()
 		if err != nil {
 			return statusErrClosed, err
@@ -273,6 +314,23 @@ func treedb_db_compact_storage(rawDB C.uint64_t, outStatsJSON **C.char, outErr *
 		}
 		h.mu.RLock()
 		defer h.mu.RUnlock()
+		if h.closed {
+			return statusErrClosed, treedb.ErrClosed
+		}
+		if h.backend != nil {
+			stats, err := h.backend.CompactStorage(context.Background(), backenddb.CompactStorageOptions{
+				Mode: backenddb.CompactStorageFull,
+			})
+			if err != nil {
+				return mapGoErr(err), err
+			}
+			buf, err := json.Marshal(stats)
+			if err != nil {
+				return statusErrInternal, err
+			}
+			writeOutCString(string(buf), outStatsJSON)
+			return statusOK, nil
+		}
 		db, err := h.getDBLocked()
 		if err != nil {
 			return statusErrClosed, err
@@ -307,6 +365,17 @@ func treedb_db_stats_json(rawDB C.uint64_t, outJSON **C.char, outErr **C.char) C
 		}
 		h.mu.RLock()
 		defer h.mu.RUnlock()
+		if h.closed {
+			return statusErrClosed, treedb.ErrClosed
+		}
+		if h.backend != nil {
+			buf, err := json.Marshal(h.backend.Stats())
+			if err != nil {
+				return statusErrInternal, err
+			}
+			writeOutCString(string(buf), outJSON)
+			return statusOK, nil
+		}
 		db, err := h.getDBLocked()
 		if err != nil {
 			return statusErrClosed, err

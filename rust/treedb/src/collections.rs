@@ -124,6 +124,16 @@ impl<'db> Collection<'db> {
             treedb_collection_ingest_files_json(self.handle, c_json.as_ptr(), &mut out, &mut err)
         };
         let guard = OwnedCString::from_raw(out);
+        if rc != TREEDB_OK {
+            let mut e = check_status(rc, err).unwrap_err();
+            let raw = guard.into_string();
+            if !raw.is_empty() {
+                if let Ok(partial) = serde_json::from_str::<IngestResult>(&raw) {
+                    e.partial_ingest = Some(partial);
+                }
+            }
+            return Err(e);
+        }
         check_status(rc, err)?;
         serde_json::from_str(&guard.into_string()).map_err(|e| Error::invalid_arg(e.to_string()))
     }

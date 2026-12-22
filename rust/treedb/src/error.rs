@@ -1,3 +1,4 @@
+use crate::collections::IngestResult;
 use std::fmt;
 use treedb_sys::*;
 
@@ -38,6 +39,7 @@ impl StatusCode {
 pub struct Error {
     pub code: StatusCode,
     pub message: String,
+    pub partial_ingest: Option<IngestResult>,
 }
 
 impl Error {
@@ -45,6 +47,7 @@ impl Error {
         Self {
             code,
             message: message.into(),
+            partial_ingest: None,
         }
     }
 
@@ -55,7 +58,11 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "treedb ({:?}): {}", self.code, self.message)
+        write!(f, "treedb ({:?}): {}", self.code, self.message)?;
+        if let Some(ref p) = self.partial_ingest {
+            write!(f, " (partial ingest: {} rows inserted)", p.rows_inserted)?;
+        }
+        Ok(())
     }
 }
 

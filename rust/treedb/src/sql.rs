@@ -227,5 +227,11 @@ mod tests {
             other => panic!("expected Float64(-Inf), got {other:?}"),
         }
         assert!(decode_value(json!({"t": "float", "v": "bogus"}), "DOUBLE").is_err());
+
+        // Integral-valued finite floats encoded as `1.0` stay Float64 even with empty column type.
+        let v: Value = serde_json::from_str("1.0").unwrap();
+        assert_eq!(decode_value(v, "").unwrap(), SqlValue::Float64(1.0));
+        let iv: Value = serde_json::from_str("1").unwrap();
+        assert_eq!(decode_value(iv, "").unwrap(), SqlValue::Int64(1));
     }
 }

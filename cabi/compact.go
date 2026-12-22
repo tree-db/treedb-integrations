@@ -34,19 +34,21 @@ type columnStoreCompactOptionsJSON struct {
 }
 
 type columnStoreCompactStatsJSON struct {
-	Compacted           bool   `json:"compacted"`
-	PreviousGeneration  uint64 `json:"previous_generation"`
-	NewGeneration       uint64 `json:"new_generation"`
-	PartsBefore         int    `json:"parts_before"`
-	PartsAfter          int    `json:"parts_after"`
-	MutationPartsBefore int    `json:"mutation_parts_before"`
-	MutationPartsAfter  int    `json:"mutation_parts_after"`
-	RowsScanned         int    `json:"rows_scanned"`
-	DeletedRows         int    `json:"deleted_rows"`
-	RowsCompacted       int    `json:"rows_compacted"`
-	PhysicalBytesRead   int64  `json:"physical_bytes_read"`
-	AssetGCRan          bool   `json:"asset_gc_ran"`
-	AssetGCError        string `json:"asset_gc_error"`
+	Compacted             bool   `json:"compacted"`
+	PreviousGeneration    uint64 `json:"previous_generation"`
+	NewGeneration         uint64 `json:"new_generation"`
+	ManifestRecordsBefore int    `json:"manifest_records_before"`
+	ManifestRecordsAfter  int    `json:"manifest_records_after"`
+	PartsBefore           int    `json:"parts_before"`
+	PartsAfter            int    `json:"parts_after"`
+	MutationPartsBefore   int    `json:"mutation_parts_before"`
+	MutationPartsAfter    int    `json:"mutation_parts_after"`
+	RowsScanned           int    `json:"rows_scanned"`
+	DeletedRows           int    `json:"deleted_rows"`
+	RowsCompacted         int    `json:"rows_compacted"`
+	PhysicalBytesRead     int64  `json:"physical_bytes_read"`
+	AssetGCRan            bool   `json:"asset_gc_ran"`
+	AssetGCError          string `json:"asset_gc_error"`
 }
 
 func parseTypedColumnCompression(raw string) (collections.ColumnStoreTypedColumnCompression, error) {
@@ -125,21 +127,23 @@ func compactColumnStore(ctx context.Context, col *collections.Collection, opts c
 		ctx = context.Background()
 	}
 	stats, err := col.ColumnStoreCompact(ctx, opts)
-	if err != nil {
-		return columnStoreCompactStatsJSON{}, err
-	}
 	out := columnStoreCompactStatsJSON{
-		Compacted:           stats.Compacted,
-		PreviousGeneration:  stats.PreviousGeneration,
-		NewGeneration:       stats.NewGeneration,
-		PartsBefore:         stats.PartsBefore,
-		PartsAfter:          stats.PartsAfter,
-		MutationPartsBefore: stats.MutationPartsBefore,
-		MutationPartsAfter:  stats.MutationPartsAfter,
-		RowsScanned:         stats.RowsScanned,
-		DeletedRows:         stats.DeletedRows,
-		RowsCompacted:       stats.RowsCompacted,
-		PhysicalBytesRead:   stats.PhysicalBytesRead,
+		Compacted:             stats.Compacted,
+		PreviousGeneration:    stats.PreviousGeneration,
+		NewGeneration:         stats.NewGeneration,
+		ManifestRecordsBefore: stats.ManifestRecordsBefore,
+		ManifestRecordsAfter:  stats.ManifestRecordsAfter,
+		PartsBefore:           stats.PartsBefore,
+		PartsAfter:            stats.PartsAfter,
+		MutationPartsBefore:   stats.MutationPartsBefore,
+		MutationPartsAfter:    stats.MutationPartsAfter,
+		RowsScanned:           stats.RowsScanned,
+		DeletedRows:           stats.DeletedRows,
+		RowsCompacted:         stats.RowsCompacted,
+		PhysicalBytesRead:     stats.PhysicalBytesRead,
+	}
+	if err != nil {
+		return out, err
 	}
 	if runAssetGC {
 		out.AssetGCRan = true
@@ -183,6 +187,11 @@ func treedb_collection_column_store_compact(rawCol C.uint64_t, optsJSON *C.char,
 		}
 		out, err := compactColumnStore(context.Background(), col, opts, runAssetGC)
 		if err != nil {
+			if out.Compacted || out.NewGeneration > out.PreviousGeneration || out.RowsCompacted > 0 {
+				if buf, merr := json.Marshal(out); merr == nil {
+					writeOutCString(string(buf), outStatsJSON)
+				}
+			}
 			return mapGoErr(err), err
 		}
 		buf, err := json.Marshal(out)

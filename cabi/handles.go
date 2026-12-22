@@ -160,6 +160,13 @@ type snapshotHandle struct {
 	snap   treedb.Snapshot
 }
 
+type collectionHandle struct {
+	mu     sync.Mutex
+	closed bool
+	parent *dbHandle
+	col    *collections.Collection
+}
+
 func newHandle(v any) C.uint64_t {
 	return C.uint64_t(cgo.NewHandle(v))
 }

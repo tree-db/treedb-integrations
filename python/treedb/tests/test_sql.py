@@ -18,6 +18,11 @@ def test_sql_param_and_copy_root_denial(tmp_path):
         res = db.execute("SELECT _id, ts FROM events WHERE svc = $1", ["api"])
         assert res.fetchone() == ("e1", 42)
         assert res.fetchone() is None
+        assert res.fetchall() == []
+
+        res2 = db.execute("SELECT _id, ts FROM events WHERE svc = $1", ["api"])
+        assert res2.fetchall() == [("e1", 42)]
+        assert res2.fetchone() is None
 
         outside = untrusted / "bad.jsonl"
         outside.write_text('{"_id":"bad","ts":1,"svc":"x"}\n')

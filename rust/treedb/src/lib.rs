@@ -14,5 +14,5 @@ pub use collections::{Collection, IngestOptions, IngestResult};
 pub use db::{Database, OpenOptions, Profile, Sizing};
 pub use error::{Error, Result, StatusCode};
 pub use ffi::engine_version;
-pub use kv::{Batch, Iter, Snapshot};
+pub use kv::{Batch, Iter, OwnedSnapshot, Snapshot};
 pub use sql::{ExecResult, QueryResult, SqlColumn, SqlParam, SqlValue};

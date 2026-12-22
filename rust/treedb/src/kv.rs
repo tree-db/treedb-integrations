@@ -116,6 +116,64 @@ impl Database {
             _db: PhantomData,
         })
     }
+
+    /// Acquires a point-in-time snapshot not tied to a Rust borrow lifetime.
+    /// Closing or dropping the parent `Database` invalidates this snapshot.
+    pub fn snapshot_owned(&self) -> Result<OwnedSnapshot> {
+        let mut handle = 0u64;
+        let mut err = ptr::null_mut();
+        let rc = unsafe { treedb_snapshot_acquire(self.handle, &mut handle, &mut err) };
+        check_status(rc, err)?;
+        Ok(OwnedSnapshot { handle })
+    }
+}
+
+/// Owned snapshot handle for FFI consumers (such as Python) where the snapshot
+/// object cannot hold a Rust lifetime borrow on `Database`.
+pub struct OwnedSnapshot {
+    handle: u64,
+}
+
+unsafe impl Send for OwnedSnapshot {}
+unsafe impl Sync for OwnedSnapshot {}
+
+impl OwnedSnapshot {
+    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let (kp, kl) = bytes_ptr_len(key);
+        let mut vp = ptr::null_mut();
+        let mut vl = 0usize;
+        let mut err = ptr::null_mut();
+        let rc = unsafe { treedb_snapshot_get(self.handle, kp, kl, &mut vp, &mut vl, &mut err) };
+        let guard = OwnedBytes::from_raw(vp, vl);
+        if rc == TREEDB_ERR_NOT_FOUND {
+            let _ = OwnedCString::from_raw(err);
+            return Ok(None);
+        }
+        check_status(rc, err)?;
+        Ok(Some(guard.into_vec()))
+    }
+
+    pub fn close(mut self) -> Result<()> {
+        let h = self.handle;
+        self.handle = 0;
+        if h == 0 {
+            return Ok(());
+        }
+        let mut err = ptr::null_mut();
+        let rc = unsafe { treedb_snapshot_close(h, &mut err) };
+        check_status(rc, err)
+    }
+}
+
+impl Drop for OwnedSnapshot {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            let mut err = ptr::null_mut();
+            let _ = unsafe { treedb_snapshot_close(self.handle, &mut err) };
+            let _ = OwnedCString::from_raw(err);
+            self.handle = 0;
+        }
+    }
 }
 
 pub struct Batch<'db> {

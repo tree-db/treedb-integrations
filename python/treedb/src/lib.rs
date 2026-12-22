@@ -117,9 +117,10 @@ pub struct QueryResult {
 
 #[pymethods]
 impl QueryResult {
-    fn fetchall(&self, py: Python<'_>) -> PyResult<Vec<Py<PyTuple>>> {
-        let mut out = Vec::with_capacity(self.rows.len());
-        for row in &self.rows {
+    fn fetchall(&mut self, py: Python<'_>) -> PyResult<Vec<Py<PyTuple>>> {
+        let start = self.cursor.min(self.rows.len());
+        let mut out = Vec::with_capacity(self.rows.len() - start);
+        for row in &self.rows[start..] {
             let items: Vec<PyObject> = row
                 .iter()
                 .cloned()
@@ -127,6 +128,7 @@ impl QueryResult {
                 .collect();
             out.push(PyTuple::new(py, items)?.unbind());
         }
+        self.cursor = self.rows.len();
         Ok(out)
     }
 
@@ -211,25 +213,36 @@ impl WriteBatch {
 
 #[pyclass]
 pub struct Snapshot {
-    inner: Arc<Mutex<Option<RustDB>>>,
-    closed: bool,
+    inner: Arc<Mutex<Option<treedb_embedded::OwnedSnapshot>>>,
 }
 
 #[pymethods]
 impl Snapshot {
     fn get(&self, py: Python<'_>, key: Vec<u8>) -> PyResult<Option<Py<PyBytes>>> {
-        if self.closed {
-            return Err(ClosedError::new_err("snapshot is closed"));
-        }
-        let val = with_db(&self.inner, py, move |db| {
-            let snap = db.snapshot()?;
-            snap.get(&key)
+        let inner = Arc::clone(&self.inner);
+        let val = py.allow_threads(move || {
+            let guard = inner
+                .lock()
+                .map_err(|_| TreeDBError::new_err("snapshot mutex poisoned"))?;
+            let snap = guard
+                .as_ref()
+                .ok_or_else(|| ClosedError::new_err("snapshot is closed"))?;
+            snap.get(&key).map_err(map_err)
         })?;
         Ok(val.map(|v| PyBytes::new(py, &v).unbind()))
     }
 
-    fn close(&mut self) {
-        self.closed = true;
+    fn close(&self, py: Python<'_>) -> PyResult<()> {
+        let inner = Arc::clone(&self.inner);
+        py.allow_threads(move || {
+            let mut guard = inner
+                .lock()
+                .map_err(|_| TreeDBError::new_err("snapshot mutex poisoned"))?;
+            if let Some(snap) = guard.take() {
+                snap.close().map_err(map_err)?;
+            }
+            Ok(())
+        })
     }
 
     fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
@@ -238,13 +251,14 @@ impl Snapshot {
 
     #[pyo3(signature = (_exc_type = None, _exc_val = None, _tb = None))]
     fn __exit__(
-        &mut self,
+        &self,
+        py: Python<'_>,
         _exc_type: Option<PyObject>,
         _exc_val: Option<PyObject>,
         _tb: Option<PyObject>,
-    ) -> bool {
-        self.close();
-        false
+    ) -> PyResult<bool> {
+        self.close(py)?;
+        Ok(false)
     }
 }
 
@@ -427,11 +441,11 @@ impl Database {
         }
     }
 
-    fn snapshot(&self) -> Snapshot {
-        Snapshot {
-            inner: Arc::clone(&self.inner),
-            closed: false,
-        }
+    fn snapshot(&self, py: Python<'_>) -> PyResult<Snapshot> {
+        let snap = with_db(&self.inner, py, |db| db.snapshot_owned())?;
+        Ok(Snapshot {
+            inner: Arc::new(Mutex::new(Some(snap))),
+        })
     }
 
     fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {

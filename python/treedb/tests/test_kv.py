@@ -18,6 +18,11 @@ def test_kv_crud_batch_scan_snapshot(tmp_path):
             b.set(b"c", b"3")
         assert [k for k, _ in db.scan(start=b"a", end=b"d")] == [b"a", b"b", b"c"]
 
+        with db.snapshot() as snap:
+            db.set(b"a", b"99")
+            assert snap.get(b"a") == b"1"
+            assert db.get(b"a") == b"99"
+
         db.checkpoint()
 
     with treedb.open(str(db_dir)) as db2:

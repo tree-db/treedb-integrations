@@ -6,6 +6,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=TREEDB_CABI_DIR");
     println!("cargo:rerun-if-env-changed=TREEDB_NO_RPATH");
     println!("cargo:rerun-if-changed=../../cabi/build.sh");
+    println!("cargo:rerun-if-changed=../../cabi/go.mod");
+    println!("cargo:rerun-if-changed=../../cabi/go.sum");
     println!("cargo:rerun-if-changed=../../cabi/db.go");
     println!("cargo:rerun-if-changed=../../cabi/kv.go");
     println!("cargo:rerun-if-changed=../../cabi/collections.go");

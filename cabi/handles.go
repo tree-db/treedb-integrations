@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"runtime/cgo"
 	"strings"
 	"sync"
 
@@ -164,35 +163,19 @@ type snapshotHandle struct {
 	snap   treedb.Snapshot
 }
 
-const maxClosedHandles = 4096
-
+// Handles use monotonic uint64 IDs instead of raw cgo.Handle values so
+// closed-handle semantics stay exact forever with O(1) bookkeeping memory.
 var (
-	handleMu      sync.RWMutex
-	closedHandles = make(map[C.uint64_t]bool)
-	closedOrder   = make([]C.uint64_t, 0, maxClosedHandles)
-	liveHandles   = make(map[C.uint64_t]cgo.Handle)
+	handleMu     sync.RWMutex
+	nextHandleID uint64 = 1
+	liveHandles         = make(map[C.uint64_t]any)
 )
 
-func recordClosedHandleLocked(id C.uint64_t) {
-	if closedHandles[id] {
-		return
-	}
-	if len(closedOrder) >= maxClosedHandles {
-		oldest := closedOrder[0]
-		closedOrder[0] = 0
-		closedOrder = closedOrder[1:]
-		delete(closedHandles, oldest)
-	}
-	closedHandles[id] = true
-	closedOrder = append(closedOrder, id)
-}
-
 func newHandle(v any) C.uint64_t {
-	h := cgo.NewHandle(v)
-	id := C.uint64_t(h)
 	handleMu.Lock()
-	liveHandles[id] = h
-	delete(closedHandles, id)
+	id := C.uint64_t(nextHandleID)
+	nextHandleID++
+	liveHandles[id] = v
 	handleMu.Unlock()
 	return id
 }
@@ -204,15 +187,13 @@ func lookupHandle[T any](raw C.uint64_t) (T, error) {
 	}
 	handleMu.RLock()
 	defer handleMu.RUnlock()
-	h, live := liveHandles[raw]
-	isClosed := closedHandles[raw]
+	val, live := liveHandles[raw]
 	if !live {
-		if isClosed {
+		if uint64(raw) < nextHandleID {
 			return zero, treedb.ErrClosed
 		}
 		return zero, errors.New("treedb: invalid handle")
 	}
-	val := h.Value()
 	typed, ok := val.(T)
 	if !ok {
 		return zero, fmt.Errorf("treedb: invalid handle type %T", val)
@@ -225,13 +206,6 @@ func deleteHandle(raw C.uint64_t) {
 		return
 	}
 	handleMu.Lock()
-	h, live := liveHandles[raw]
-	if live {
-		delete(liveHandles, raw)
-		recordClosedHandleLocked(raw)
-	}
+	delete(liveHandles, raw)
 	handleMu.Unlock()
-	if live {
-		h.Delete()
-	}
 }

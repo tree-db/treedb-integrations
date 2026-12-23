@@ -693,7 +693,10 @@ impl Database {
                     cd.set_item("name", col.name)?;
                     cd.set_item("type", col.col_type)?;
                     match col.null_bitmap {
-                        Some(bm) => cd.set_item("null_bitmap", PyBytes::new(py, &bm))?,
+                        Some(bm) => {
+                            let valid: Vec<u8> = bm.iter().map(|b| !b).collect();
+                            cd.set_item("null_bitmap", PyBytes::new(py, &valid))?
+                        }
                         None => cd.set_item("null_bitmap", py.None())?,
                     }
                     match col.data {
@@ -721,7 +724,12 @@ impl Database {
                         }
                         ColumnData::Bool(vals) => {
                             cd.set_item("kind", "bool")?;
-                            let raw: Vec<u8> = vals.into_iter().map(u8::from).collect();
+                            let mut raw = vec![0u8; vals.len().div_ceil(8)];
+                            for (i, &v) in vals.iter().enumerate() {
+                                if v {
+                                    raw[i / 8] |= 1u8 << (i % 8);
+                                }
+                            }
                             cd.set_item("data", PyBytes::new(py, &raw))?;
                             cd.set_item("offsets", py.None())?;
                         }

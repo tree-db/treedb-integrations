@@ -469,9 +469,20 @@ func (c *colBuilder) markNull(rowIdx int) {
 	c.hasNulls = true
 	byteIdx := rowIdx >> 3
 	if byteIdx >= len(c.nullBitmap) {
-		grow := make([]byte, byteIdx+1)
-		copy(grow, c.nullBitmap)
-		c.nullBitmap = grow
+		need := byteIdx + 1
+		if need > cap(c.nullBitmap) {
+			newCap := cap(c.nullBitmap) * 2
+			if newCap < need {
+				newCap = need
+			}
+			grow := make([]byte, need, newCap)
+			copy(grow, c.nullBitmap)
+			c.nullBitmap = grow
+		} else {
+			oldLen := len(c.nullBitmap)
+			c.nullBitmap = c.nullBitmap[:need]
+			clear(c.nullBitmap[oldLen:])
+		}
 	}
 	c.nullBitmap[byteIdx] |= 1 << uint(rowIdx&7)
 	switch c.kind {

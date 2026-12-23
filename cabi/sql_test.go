@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -147,5 +149,234 @@ func TestCABI_SQLParamQueryAndCopyFromRoot(t *testing.T) {
 	cnt = 0
 	if err := sqlDB2.QueryRowContext(ctx, `SELECT COUNT(*) FROM events`).Scan(&cnt); err != nil || cnt != 2 {
 		t.Fatalf("reopen SELECT COUNT: cnt=%d err=%v, want 2", cnt, err)
+	}
+}
+
+func TestCABI_SQLQueryColumns(t *testing.T) {
+	// 1. Mixed runtime types must return an error so caller falls back to JSON.
+	mixed := &colBuilder{name: "m", colType: "ANY"}
+	if err := mixed.appendValue(int64(1), 0); err != nil {
+		t.Fatalf("first append failed: %v", err)
+	}
+	if err := mixed.appendValue("two", 1); err == nil {
+		t.Fatal("expected mixed-type error on int64 + string")
+	}
+
+	// 2. Leading NULLs, all typed kinds, NaN/Inf, bytes, utf8, bool.
+	cols := []*colBuilder{
+		{name: "i", colType: "BIGINT"},
+		{name: "f", colType: "DOUBLE"},
+		{name: "b", colType: "BOOLEAN"},
+		{name: "s", colType: "TEXT"},
+		{name: "raw", colType: "BYTEA"},
+		{name: "all_null", colType: "BIGINT"},
+	}
+	rows := [][]any{
+		{nil, math.NaN(), true, nil, []byte{0x01, 0x02}, nil},
+		{int64(42), math.Inf(1), false, "hi", nil, nil},
+		{int64(-7), math.Inf(-1), nil, "world", []byte{}, nil},
+	}
+	for rIdx, r := range rows {
+		for cIdx, v := range r {
+			if err := cols[cIdx].appendValue(v, rIdx); err != nil {
+				t.Fatalf("row %d col %d append: %v", rIdx, cIdx, err)
+			}
+		}
+	}
+	encoded, err := encodeColumnBatch(cols, len(rows))
+	if err != nil {
+		t.Fatalf("encodeColumnBatch: %v", err)
+	}
+	if string(encoded[0:4]) != "TDBC" {
+		t.Fatalf("magic = %q, want TDBC", string(encoded[0:4]))
+	}
+	if got := binary.LittleEndian.Uint32(encoded[4:8]); got != 1 {
+		t.Fatalf("version = %d, want 1", got)
+	}
+	if got := binary.LittleEndian.Uint32(encoded[8:12]); got != 6 {
+		t.Fatalf("num_cols = %d, want 6", got)
+	}
+	if got := binary.LittleEndian.Uint32(encoded[12:16]); got != 3 {
+		t.Fatalf("num_rows = %d, want 3", got)
+	}
+
+	// Verify round-trip decoding of every column.
+	pos := 16
+	readU32 := func() uint32 {
+		v := binary.LittleEndian.Uint32(encoded[pos : pos+4])
+		pos += 4
+		return v
+	}
+	readStr := func() string {
+		n := int(readU32())
+		s := string(encoded[pos : pos+n])
+		pos += n
+		return s
+	}
+
+	// col 0: i (int64, row 0 null)
+	if name, typ := readStr(), readStr(); name != "i" || typ != "BIGINT" {
+		t.Fatalf("col0 header = %q %q", name, typ)
+	}
+	if encoded[pos] != colKindInt64 || encoded[pos+1] != 1 {
+		t.Fatalf("col0 kind/nulls = %d/%d", encoded[pos], encoded[pos+1])
+	}
+	pos += 2
+	if bm := encoded[pos]; bm != 0b001 {
+		t.Fatalf("col0 bitmap = %03b, want 001", bm)
+	}
+	pos++
+	if v := int64(binary.LittleEndian.Uint64(encoded[pos+8 : pos+16])); v != 42 {
+		t.Fatalf("col0[1] = %d, want 42", v)
+	}
+	if v := int64(binary.LittleEndian.Uint64(encoded[pos+16 : pos+24])); v != -7 {
+		t.Fatalf("col0[2] = %d, want -7", v)
+	}
+	pos += 24
+
+	// col 1: f (float64, no nulls, NaN/+Inf/-Inf)
+	if name, typ := readStr(), readStr(); name != "f" || typ != "DOUBLE" {
+		t.Fatalf("col1 header = %q %q", name, typ)
+	}
+	if encoded[pos] != colKindFloat64 || encoded[pos+1] != 0 {
+		t.Fatalf("col1 kind/nulls = %d/%d", encoded[pos], encoded[pos+1])
+	}
+	pos += 2
+	f0 := math.Float64frombits(binary.LittleEndian.Uint64(encoded[pos : pos+8]))
+	f1 := math.Float64frombits(binary.LittleEndian.Uint64(encoded[pos+8 : pos+16]))
+	f2 := math.Float64frombits(binary.LittleEndian.Uint64(encoded[pos+16 : pos+24]))
+	if !math.IsNaN(f0) || !math.IsInf(f1, 1) || !math.IsInf(f2, -1) {
+		t.Fatalf("col1 floats = %v %v %v", f0, f1, f2)
+	}
+	pos += 24
+
+	// col 2: b (bool, row 2 null)
+	if name, typ := readStr(), readStr(); name != "b" || typ != "BOOLEAN" {
+		t.Fatalf("col2 header = %q %q", name, typ)
+	}
+	if encoded[pos] != colKindBool || encoded[pos+1] != 1 {
+		t.Fatalf("col2 kind/nulls = %d/%d", encoded[pos], encoded[pos+1])
+	}
+	pos += 2
+	if encoded[pos] != 0b100 {
+		t.Fatalf("col2 bitmap = %03b, want 100", encoded[pos])
+	}
+	pos++
+	if encoded[pos] != 1 || encoded[pos+1] != 0 || encoded[pos+2] != 0 {
+		t.Fatalf("col2 bools = %v", encoded[pos:pos+3])
+	}
+	pos += 3
+
+	// col 3: s (utf8, row 0 null, "hi", "world")
+	if name, typ := readStr(), readStr(); name != "s" || typ != "TEXT" {
+		t.Fatalf("col3 header = %q %q", name, typ)
+	}
+	if encoded[pos] != colKindUTF8 || encoded[pos+1] != 1 {
+		t.Fatalf("col3 kind/nulls = %d/%d", encoded[pos], encoded[pos+1])
+	}
+	pos += 2
+	if encoded[pos] != 0b001 {
+		t.Fatalf("col3 bitmap = %03b, want 001", encoded[pos])
+	}
+	pos++
+	offs := []uint32{readU32(), readU32(), readU32(), readU32()}
+	if offs[0] != 0 || offs[1] != 0 || offs[2] != 2 || offs[3] != 7 {
+		t.Fatalf("col3 offsets = %v, want [0 0 2 7]", offs)
+	}
+	if got := string(encoded[pos : pos+7]); got != "hiworld" {
+		t.Fatalf("col3 payload = %q, want hiworld", got)
+	}
+	pos += 7
+
+	// col 4: raw (bytes, row 1 null, {1,2}, {})
+	if name, typ := readStr(), readStr(); name != "raw" || typ != "BYTEA" {
+		t.Fatalf("col4 header = %q %q", name, typ)
+	}
+	if encoded[pos] != colKindBytes || encoded[pos+1] != 1 {
+		t.Fatalf("col4 kind/nulls = %d/%d", encoded[pos], encoded[pos+1])
+	}
+	pos += 2
+	if encoded[pos] != 0b010 {
+		t.Fatalf("col4 bitmap = %03b, want 010", encoded[pos])
+	}
+	pos++
+	roffs := []uint32{readU32(), readU32(), readU32(), readU32()}
+	if roffs[0] != 0 || roffs[1] != 2 || roffs[2] != 2 || roffs[3] != 2 {
+		t.Fatalf("col4 offsets = %v, want [0 2 2 2]", roffs)
+	}
+	if encoded[pos] != 0x01 || encoded[pos+1] != 0x02 {
+		t.Fatalf("col4 payload = %v, want [1 2]", encoded[pos:pos+2])
+	}
+	pos += 2
+
+	// col 5: all_null (int64, all 3 rows null)
+	if name, typ := readStr(), readStr(); name != "all_null" || typ != "BIGINT" {
+		t.Fatalf("col5 header = %q %q", name, typ)
+	}
+	if encoded[pos] != colKindInt64 || encoded[pos+1] != 1 {
+		t.Fatalf("col5 kind/nulls = %d/%d", encoded[pos], encoded[pos+1])
+	}
+	pos += 2
+	if encoded[pos] != 0b111 {
+		t.Fatalf("col5 bitmap = %03b, want 111", encoded[pos])
+	}
+	pos += 1 + 24
+	if pos != len(encoded) {
+		t.Fatalf("trailing bytes: pos=%d len=%d", pos, len(encoded))
+	}
+
+	// 3. Empty result set (0 rows) over live SQL DB.
+	dbDir := filepath.Join(t.TempDir(), "db")
+	opts, _ := json.Marshal(map[string]any{
+		"dir":     dbDir,
+		"profile": "command_wal_durable",
+		"sizing":  "embedded",
+	})
+	h, code, err := openDBFromJSON(string(opts))
+	if err != nil || code != statusOK {
+		t.Fatalf("open: code=%d err=%v", code, err)
+	}
+	defer func() { _ = h.close() }()
+	sqlDB, _, err := h.ensureSQLDB()
+	if err != nil {
+		t.Fatalf("ensureSQLDB: %v", err)
+	}
+	ctx := context.Background()
+	if _, err := sqlDB.ExecContext(ctx, `
+		CREATE TABLE items (
+			_id TEXT PRIMARY KEY,
+			n BIGINT,
+			score DOUBLE,
+			active BOOLEAN,
+			label TEXT
+		) ENGINE = row;
+	`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+
+	emptyBuf, ecode, err := querySQLColumnsBytes(sqlDB, `SELECT n, score, active, label FROM items`, nil)
+	if err != nil || ecode != statusOK {
+		t.Fatalf("empty querySQLColumnsBytes: code=%d err=%v", ecode, err)
+	}
+	if got := binary.LittleEndian.Uint32(emptyBuf[12:16]); got != 0 {
+		t.Fatalf("empty num_rows = %d, want 0", got)
+	}
+
+	if _, err := sqlDB.ExecContext(ctx, `
+		INSERT INTO items (_id, n, score, active, label) VALUES
+			('a', 10, 1.5, true, 'alpha'),
+			('b', NULL, 2.5, false, NULL);
+	`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	nonEmptyBuf, ncode, err := querySQLColumnsBytes(sqlDB, `SELECT n, score, active, label FROM items ORDER BY _id`, nil)
+	if err != nil || ncode != statusOK {
+		t.Fatalf("non-empty querySQLColumnsBytes: code=%d err=%v", ncode, err)
+	}
+	if got := binary.LittleEndian.Uint32(nonEmptyBuf[8:12]); got != 4 {
+		t.Fatalf("non-empty num_cols = %d, want 4", got)
+	}
+	if got := binary.LittleEndian.Uint32(nonEmptyBuf[12:16]); got != 2 {
+		t.Fatalf("non-empty num_rows = %d, want 2", got)
 	}
 }

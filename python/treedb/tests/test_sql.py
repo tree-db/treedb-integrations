@@ -46,3 +46,11 @@ def test_sql_param_and_copy_root_denial(tmp_path):
 
     with treedb.open(str(db_dir)) as db2:
         assert db2.execute("SELECT COUNT(*) FROM events").fetchall() == [(1,)]
+        batch = db2.execute_columns("SELECT _id, ts FROM events ORDER BY _id")
+        assert batch["num_rows"] == 1
+        assert len(batch["columns"]) == 2
+        c0, c1 = batch["columns"]
+        assert c0["name"] == "_id" and c0["kind"] == "utf8" and c0["null_bitmap"] is None
+        assert c0["data"] == b"e1"
+        assert c1["name"] == "ts" and c1["kind"] == "int64" and c1["null_bitmap"] is None
+        assert int.from_bytes(c1["data"], "little", signed=True) == 42

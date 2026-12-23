@@ -229,4 +229,12 @@ extern "C" {
         out_json: *mut *mut c_char,
         out_err: *mut *mut c_char,
     ) -> i32;
+    pub fn treedb_sql_query_columns(
+        db: u64,
+        sql: *const c_char,
+        params_json: *const c_char,
+        out_buf: *mut *mut u8,
+        out_len: *mut usize,
+        out_err: *mut *mut c_char,
+    ) -> i32;
 }

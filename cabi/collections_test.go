@@ -232,3 +232,141 @@ func TestCABI_ColumnStoreCompactAndGC(t *testing.T) {
 		t.Fatalf("got count=%d, want 12", cnt)
 	}
 }
+
+func TestCABI_ColumnarReadOnlyGuards(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "db")
+
+	// Create and populate columnar table in writable mode first.
+	wOpts, _ := json.Marshal(map[string]any{
+		"dir":     dataDir,
+		"profile": "command_wal_durable",
+		"sizing":  "columnar",
+	})
+	wh, wcode, err := openDBFromJSON(string(wOpts))
+	if err != nil || wcode != statusOK {
+		t.Fatalf("writable open: code=%d err=%v", wcode, err)
+	}
+	sqlDB, scode, err := wh.ensureSQLDB()
+	if err != nil || scode != statusOK {
+		t.Fatalf("ensureSQLDB: code=%d err=%v", scode, err)
+	}
+	ctx := context.Background()
+	if _, err := sqlDB.ExecContext(ctx, `CREATE TABLE events (k BIGINT, ts BIGINT, v TEXT) ENGINE = column WITH (omit_primary_key_index = true) ORDER BY (k, ts)`); err != nil {
+		t.Fatalf("CREATE TABLE: %v", err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO events (k, ts, v) VALUES (1, 100, 'alpha'), (2, 200, 'beta')`); err != nil {
+		t.Fatalf("INSERT: %v", err)
+	}
+	if err := wh.close(); err != nil {
+		t.Fatalf("writable close: %v", err)
+	}
+
+	// Reopen columnar DB with read_only=true.
+	rOpts, _ := json.Marshal(map[string]any{
+		"dir":       dataDir,
+		"profile":   "command_wal_durable",
+		"sizing":    "columnar",
+		"read_only": true,
+	})
+	rh, rcode, err := openDBFromJSON(string(rOpts))
+	if err != nil || rcode != statusOK {
+		t.Fatalf("read_only columnar open: code=%d err=%v", rcode, err)
+	}
+	defer func() { _ = rh.close() }()
+
+	if !rh.isReadOnly() {
+		t.Fatal("expected readOnly=true on columnar handle")
+	}
+
+	// SELECT must succeed.
+	rSQL, rscode, err := rh.ensureSQLDB()
+	if err != nil || rscode != statusOK {
+		t.Fatalf("read_only ensureSQLDB: code=%d err=%v", rscode, err)
+	}
+	var cnt int64
+	if err := rSQL.QueryRowContext(ctx, `SELECT COUNT(*) FROM events`).Scan(&cnt); err != nil || cnt != 2 {
+		t.Fatalf("read_only SELECT COUNT: cnt=%d err=%v, want 2", cnt, err)
+	}
+
+	// Query helper must reject mutating SQL in read-only mode.
+	if isReadOnlySQL(`INSERT INTO events VALUES (3, 300, 'gamma')`) {
+		t.Fatal("isReadOnlySQL(INSERT) = true, want false")
+	}
+	if isReadOnlySQL(`CREATE TABLE x (a BIGINT)`) {
+		t.Fatal("isReadOnlySQL(CREATE) = true, want false")
+	}
+	if isReadOnlySQL(`DROP TABLE events`) {
+		t.Fatal("isReadOnlySQL(DROP) = true, want false")
+	}
+	if !isReadOnlySQL(`SELECT k, v FROM events`) {
+		t.Fatal("isReadOnlySQL(SELECT) = false, want true")
+	}
+	if !isReadOnlySQL(`/* c */ SELECT COUNT(*) FROM events`) {
+		t.Fatal("isReadOnlySQL(commented SELECT) = false, want true")
+	}
+
+	// Exported C ABI write/DDL/compact/ingest/checkpoint/compact_storage calls
+	// must all reject with statusErrUnsupported.
+	rawDB := newHandle(rh)
+	defer deleteHandle(rawDB)
+
+	if code := int32(treedb_db_checkpoint(rawDB, nil)); code != statusErrUnsupported {
+		t.Fatalf("checkpoint on ro columnar: code=%d, want %d", code, statusErrUnsupported)
+	}
+	if code := int32(treedb_db_compact_storage(rawDB, nil, nil)); code != statusErrUnsupported {
+		t.Fatalf("compact_storage on ro columnar: code=%d, want %d", code, statusErrUnsupported)
+	}
+	badMeta := cStringForTest(`{"name":"ro_should_fail"}`)
+	defer freeCStringForTest(badMeta)
+	if code := int32(treedb_collection_create(rawDB, badMeta, nil, nil)); code != statusErrUnsupported {
+		t.Fatalf("collection_create on ro columnar: code=%d, want %d", code, statusErrUnsupported)
+	}
+	badName := cStringForTest("events")
+	defer freeCStringForTest(badName)
+	if code := int32(treedb_collection_drop(rawDB, badName, nil, nil)); code != statusErrUnsupported {
+		t.Fatalf("collection_drop on ro columnar: code=%d, want %d", code, statusErrUnsupported)
+	}
+	execSQL := cStringForTest(`INSERT INTO events (k, ts, v) VALUES (3, 300, 'no')`)
+	defer freeCStringForTest(execSQL)
+	if code := int32(treedb_sql_exec_json(rawDB, execSQL, nil, nil, nil)); code != statusErrUnsupported {
+		t.Fatalf("sql_exec_json on ro columnar: code=%d, want %d", code, statusErrUnsupported)
+	}
+	if code := int32(treedb_sql_query_json(rawDB, execSQL, nil, nil, nil)); code != statusErrUnsupported {
+		t.Fatalf("sql_query_json(INSERT) on ro columnar: code=%d, want %d", code, statusErrUnsupported)
+	}
+	if code := int32(treedb_sql_query_columns(rawDB, execSQL, nil, nil, nil, nil)); code != statusErrUnsupported {
+		t.Fatalf("sql_query_columns(INSERT) on ro columnar: code=%d, want %d", code, statusErrUnsupported)
+	}
+	dummyStream := newArrowStreamStructForTest()
+	if code := int32(treedb_sql_query_arrow_stream(rawDB, execSQL, nil, dummyStream, nil)); code != statusErrUnsupported {
+		t.Fatalf("sql_query_arrow_stream(INSERT) on ro columnar: code=%d, want %d", code, statusErrUnsupported)
+	}
+
+	// Open collection handle on ro columnar and test insert/delete/compact/ingest guards.
+	mgr, _, err := rh.ensureCollectionManager()
+	if err != nil {
+		t.Fatalf("ensureCollectionManager: %v", err)
+	}
+	col, err := mgr.OpenCollection("events")
+	if err != nil {
+		t.Fatalf("OpenCollection: %v", err)
+	}
+	rawCol := newHandle(&collectionHandle{parent: rh, col: col})
+	defer deleteHandle(rawCol)
+
+	if code := int32(treedb_collection_insert(rawCol, nil, 0, nil, 0, nil, nil, nil)); code != statusErrUnsupported {
+		t.Fatalf("collection_insert on ro columnar: code=%d, want %d", code, statusErrUnsupported)
+	}
+	if code := int32(treedb_collection_delete(rawCol, nil, 0, nil)); code != statusErrUnsupported {
+		t.Fatalf("collection_delete on ro columnar: code=%d, want %d", code, statusErrUnsupported)
+	}
+	if code := int32(treedb_collection_column_store_compact(rawCol, nil, nil, nil)); code != statusErrUnsupported {
+		t.Fatalf("collection_compact on ro columnar: code=%d, want %d", code, statusErrUnsupported)
+	}
+	ingestOpts := cStringForTest(`{"patterns":["/nonexistent/*.jsonl"],"format":"jsonl"}`)
+	defer freeCStringForTest(ingestOpts)
+	if code := int32(treedb_collection_ingest_files_json(rawCol, ingestOpts, nil, nil)); code != statusErrUnsupported {
+		t.Fatalf("collection_ingest on ro columnar: code=%d, want %d", code, statusErrUnsupported)
+	}
+}

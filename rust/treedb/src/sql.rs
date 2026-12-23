@@ -1,3 +1,5 @@
+use std::ffi::{c_void, CStr, CString};
+use std::os::raw::{c_char, c_int};
 use std::ptr;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -6,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::db::Database;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, StatusCode};
 use crate::ffi::{check_status, to_cstring, OwnedBytes, OwnedCString};
 use treedb_sys::*;
 
@@ -400,6 +402,481 @@ impl Database {
         let raw = guard.into_vec();
         decode_column_batch(&raw)
     }
+
+    /// Execute a SQL query using the zero-copy Arrow C Data Interface
+    /// (`ArrowArrayStream`) backed by `sql.QueryColumnBatches`.
+    /// Returns `StatusCode::Unsupported` when the query is ineligible for
+    /// direct column batch streaming (no partial batches emitted), allowing
+    /// callers to fall back to [`Database::query_columns`] or [`Database::query`].
+    pub fn query_arrow_stream(&self, sql: &str, params: &[SqlParam]) -> Result<ArrowArrayStream> {
+        let c_sql = to_cstring(sql)?;
+        let params_json = encode_params(params)?;
+        let c_params = to_cstring(&params_json)?;
+        let mut raw = treedb_sys::ArrowArrayStream::default();
+        let mut err = ptr::null_mut();
+        let rc = unsafe {
+            treedb_sql_query_arrow_stream(
+                self.handle,
+                c_sql.as_ptr(),
+                c_params.as_ptr(),
+                &mut raw,
+                &mut err,
+            )
+        };
+        check_status(rc, err)?;
+        Ok(ArrowArrayStream { raw })
+    }
+}
+
+/// Safe RAII wrapper around a C ABI [`treedb_sys::ArrowArrayStream`].
+///
+/// Dropping this value calls `stream.release(&mut stream)` idempotently if it
+/// has not already been released or transferred via [`ArrowArrayStream::into_raw`].
+pub struct ArrowArrayStream {
+    raw: treedb_sys::ArrowArrayStream,
+}
+
+// SAFETY: The producer implementation in Go protects mutable stream state with
+// a mutex and synchronizes buffer lifetimes strictly across release callbacks.
+unsafe impl Send for ArrowArrayStream {}
+
+impl ArrowArrayStream {
+    /// Returns `true` if the stream has not been released or moved out.
+    pub fn is_valid(&self) -> bool {
+        self.raw.release.is_some()
+    }
+
+    /// Consumes this wrapper and returns the raw C struct without calling `release`.
+    /// The caller becomes responsible for invoking `raw.release` when done.
+    pub fn into_raw(mut self) -> treedb_sys::ArrowArrayStream {
+        std::mem::take(&mut self.raw)
+    }
+
+    /// Calls `get_schema` on the underlying stream.
+    pub fn get_schema(&mut self) -> Result<treedb_sys::ArrowSchema> {
+        let f = self
+            .raw
+            .get_schema
+            .ok_or_else(|| Error::new(StatusCode::Closed, "arrow stream is released"))?;
+        let mut schema = treedb_sys::ArrowSchema::default();
+        let rc = unsafe { f(&mut self.raw, &mut schema) };
+        if rc != 0 {
+            return Err(Error::new(
+                StatusCode::Io,
+                self.last_error()
+                    .unwrap_or_else(|| format!("arrow stream get_schema failed (errno={rc})")),
+            ));
+        }
+        Ok(schema)
+    }
+
+    /// Calls `get_next` on the underlying stream. Returns `Ok(None)` at end of stream.
+    pub fn get_next(&mut self) -> Result<Option<treedb_sys::ArrowArray>> {
+        let f = self
+            .raw
+            .get_next
+            .ok_or_else(|| Error::new(StatusCode::Closed, "arrow stream is released"))?;
+        let mut array = treedb_sys::ArrowArray::default();
+        let rc = unsafe { f(&mut self.raw, &mut array) };
+        if rc != 0 {
+            return Err(Error::new(
+                StatusCode::Io,
+                self.last_error()
+                    .unwrap_or_else(|| format!("arrow stream get_next failed (errno={rc})")),
+            ));
+        }
+        if array.release.is_none() {
+            Ok(None)
+        } else {
+            Ok(Some(array))
+        }
+    }
+
+    /// Returns the last error string reported by the underlying stream, if any.
+    pub fn last_error(&mut self) -> Option<String> {
+        let f = self.raw.get_last_error?;
+        let p = unsafe { f(&mut self.raw) };
+        if p.is_null() {
+            None
+        } else {
+            Some(unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() })
+        }
+    }
+
+    /// Explicitly releases the underlying stream idempotently.
+    pub fn release(&mut self) {
+        if let Some(rel) = self.raw.release.take() {
+            unsafe { rel(&mut self.raw) };
+        }
+        self.raw = treedb_sys::ArrowArrayStream::default();
+    }
+
+    /// Wraps a decoded `TDBC` v1 [`ColumnBatch`] as a single-batch
+    /// `ArrowArrayStream` (used for seamless fallback when a SQL query is
+    /// ineligible for direct columnar streaming).
+    pub fn from_column_batch(batch: ColumnBatch) -> Self {
+        let state = Box::new(RustColumnBatchStreamState {
+            batch: Some(batch.clone()),
+            schema_cols: batch
+                .columns
+                .into_iter()
+                .map(|c| (c.name, arrow_format_for_column_data(&c.data)))
+                .collect(),
+            emitted: false,
+            last_error: None,
+        });
+        Self {
+            raw: treedb_sys::ArrowArrayStream {
+                get_schema: Some(rust_batch_stream_get_schema),
+                get_next: Some(rust_batch_stream_get_next),
+                get_last_error: Some(rust_batch_stream_get_last_error),
+                release: Some(rust_batch_stream_release),
+                private_data: Box::into_raw(state) as *mut c_void,
+            },
+        }
+    }
+}
+
+impl Drop for ArrowArrayStream {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn arrow_format_for_column_data(data: &ColumnData) -> &'static str {
+    match data {
+        ColumnData::Int64(_) => "l",
+        ColumnData::Float64(_) => "g",
+        ColumnData::Bool(_) => "b",
+        ColumnData::Utf8 { .. } => "u",
+        ColumnData::Bytes { .. } => "z",
+    }
+}
+
+struct RustColumnBatchStreamState {
+    batch: Option<ColumnBatch>,
+    schema_cols: Vec<(String, &'static str)>,
+    emitted: bool,
+    last_error: Option<CString>,
+}
+
+struct RustArrowSchemaPrivate {
+    _format: CString,
+    _name: Option<CString>,
+    _children_ptrs: Vec<*mut treedb_sys::ArrowSchema>,
+    _children_boxes: Vec<Box<treedb_sys::ArrowSchema>>,
+}
+
+struct RustArrowArrayPrivate {
+    _buffers: Vec<*const c_void>,
+    _owned_u8: Vec<Vec<u8>>,
+    _owned_i64: Vec<Vec<i64>>,
+    _owned_f64: Vec<Vec<f64>>,
+    _owned_i32: Vec<Vec<i32>>,
+    _children_ptrs: Vec<*mut treedb_sys::ArrowArray>,
+    _children_boxes: Vec<Box<treedb_sys::ArrowArray>>,
+}
+
+unsafe extern "C" fn rust_arrow_schema_release(schema: *mut treedb_sys::ArrowSchema) {
+    if schema.is_null() {
+        return;
+    }
+    let s = &mut *schema;
+    if s.release.is_none() {
+        return;
+    }
+    s.release = None;
+    if !s.private_data.is_null() {
+        let priv_box = Box::from_raw(s.private_data as *mut RustArrowSchemaPrivate);
+        for &child in &priv_box._children_ptrs {
+            if !child.is_null() {
+                if let Some(rel) = (*child).release {
+                    rel(child);
+                }
+            }
+        }
+        s.private_data = ptr::null_mut();
+    }
+    s.format = ptr::null();
+    s.name = ptr::null();
+    s.children = ptr::null_mut();
+    s.n_children = 0;
+}
+
+unsafe extern "C" fn rust_arrow_array_release(array: *mut treedb_sys::ArrowArray) {
+    if array.is_null() {
+        return;
+    }
+    let a = &mut *array;
+    if a.release.is_none() {
+        return;
+    }
+    a.release = None;
+    if !a.private_data.is_null() {
+        let priv_box = Box::from_raw(a.private_data as *mut RustArrowArrayPrivate);
+        for &child in &priv_box._children_ptrs {
+            if !child.is_null() {
+                if let Some(rel) = (*child).release {
+                    rel(child);
+                }
+            }
+        }
+        a.private_data = ptr::null_mut();
+    }
+    a.buffers = ptr::null_mut();
+    a.children = ptr::null_mut();
+    a.n_children = 0;
+}
+
+unsafe extern "C" fn rust_batch_stream_get_schema(
+    stream: *mut treedb_sys::ArrowArrayStream,
+    out: *mut treedb_sys::ArrowSchema,
+) -> c_int {
+    if stream.is_null() || out.is_null() || (*stream).private_data.is_null() {
+        return libc_einval();
+    }
+    *out = treedb_sys::ArrowSchema::default();
+    let st = &mut *((*stream).private_data as *mut RustColumnBatchStreamState);
+    st.last_error = None;
+
+    let mut children_boxes = Vec::with_capacity(st.schema_cols.len());
+    let mut children_ptrs = Vec::with_capacity(st.schema_cols.len());
+
+    for (name, fmt) in &st.schema_cols {
+        let c_fmt = CString::new(*fmt).unwrap();
+        let c_name = CString::new(name.as_str()).unwrap_or_else(|_| CString::new("").unwrap());
+        let child_priv = Box::new(RustArrowSchemaPrivate {
+            _format: c_fmt,
+            _name: Some(c_name),
+            _children_ptrs: Vec::new(),
+            _children_boxes: Vec::new(),
+        });
+        let child = Box::new(treedb_sys::ArrowSchema {
+            format: child_priv._format.as_ptr(),
+            name: child_priv._name.as_ref().unwrap().as_ptr(),
+            metadata: ptr::null(),
+            flags: 2, // ARROW_FLAG_NULLABLE
+            n_children: 0,
+            children: ptr::null_mut(),
+            dictionary: ptr::null_mut(),
+            release: Some(rust_arrow_schema_release),
+            private_data: Box::into_raw(child_priv) as *mut c_void,
+        });
+        let ptr = Box::into_raw(child);
+        children_ptrs.push(ptr);
+        children_boxes.push(Box::from_raw(ptr));
+    }
+
+    let root_fmt = CString::new("+s").unwrap();
+    let mut root_priv = Box::new(RustArrowSchemaPrivate {
+        _format: root_fmt,
+        _name: None,
+        _children_ptrs: children_ptrs,
+        _children_boxes: children_boxes,
+    });
+    (*out).format = root_priv._format.as_ptr();
+    (*out).name = ptr::null();
+    (*out).metadata = ptr::null();
+    (*out).flags = 0;
+    (*out).n_children = root_priv._children_ptrs.len() as i64;
+    (*out).children = if root_priv._children_ptrs.is_empty() {
+        ptr::null_mut()
+    } else {
+        root_priv._children_ptrs.as_mut_ptr()
+    };
+    (*out).dictionary = ptr::null_mut();
+    (*out).release = Some(rust_arrow_schema_release);
+    (*out).private_data = Box::into_raw(root_priv) as *mut c_void;
+    0
+}
+
+unsafe extern "C" fn rust_batch_stream_get_next(
+    stream: *mut treedb_sys::ArrowArrayStream,
+    out: *mut treedb_sys::ArrowArray,
+) -> c_int {
+    if stream.is_null() || out.is_null() || (*stream).private_data.is_null() {
+        return libc_einval();
+    }
+    *out = treedb_sys::ArrowArray::default();
+    let st = &mut *((*stream).private_data as *mut RustColumnBatchStreamState);
+    st.last_error = None;
+    if st.emitted {
+        return 0;
+    }
+    st.emitted = true;
+    let Some(batch) = st.batch.take() else {
+        return 0;
+    };
+    if batch.num_rows == 0 {
+        return 0;
+    }
+
+    let rows = batch.num_rows;
+    let mut children_boxes = Vec::with_capacity(batch.columns.len());
+    let mut children_ptrs = Vec::with_capacity(batch.columns.len());
+
+    for col in batch.columns {
+        let mut owned_u8 = Vec::new();
+        let mut owned_i64 = Vec::new();
+        let mut owned_f64 = Vec::new();
+        let mut owned_i32 = Vec::new();
+
+        // TDBC null_bitmap uses 1=NULL, 0=valid; Arrow validity bitmap uses 1=valid, 0=NULL.
+        let (validity_ptr, null_count) = match col.null_bitmap {
+            Some(bm) if !bm.is_empty() => {
+                let valid_bm: Vec<u8> = bm.iter().map(|b| !b).collect();
+                let mut nulls = 0usize;
+                for r in 0..rows {
+                    let is_null = (bm.get(r >> 3).copied().unwrap_or(0) >> (r & 7)) & 1 == 1;
+                    if is_null {
+                        nulls += 1;
+                    }
+                }
+                let p = valid_bm.as_ptr() as *const c_void;
+                owned_u8.push(valid_bm);
+                (p, nulls as i64)
+            }
+            _ => (ptr::null(), 0),
+        };
+
+        let buffers = match col.data {
+            ColumnData::Int64(v) => {
+                let p = if v.is_empty() {
+                    ptr::null()
+                } else {
+                    v.as_ptr() as *const c_void
+                };
+                owned_i64.push(v);
+                vec![validity_ptr, p]
+            }
+            ColumnData::Float64(v) => {
+                let p = if v.is_empty() {
+                    ptr::null()
+                } else {
+                    v.as_ptr() as *const c_void
+                };
+                owned_f64.push(v);
+                vec![validity_ptr, p]
+            }
+            ColumnData::Bool(v) => {
+                let mut packed = vec![0u8; v.len().div_ceil(8)];
+                for (i, &b) in v.iter().enumerate() {
+                    if b {
+                        packed[i >> 3] |= 1u8 << (i & 7);
+                    }
+                }
+                let p = if packed.is_empty() {
+                    ptr::null()
+                } else {
+                    packed.as_ptr() as *const c_void
+                };
+                owned_u8.push(packed);
+                vec![validity_ptr, p]
+            }
+            ColumnData::Utf8 { offsets, data } | ColumnData::Bytes { offsets, data } => {
+                let i32_off: Vec<i32> = offsets.into_iter().map(|o| o as i32).collect();
+                let op = if i32_off.is_empty() {
+                    ptr::null()
+                } else {
+                    i32_off.as_ptr() as *const c_void
+                };
+                let dp = if data.is_empty() {
+                    ptr::null()
+                } else {
+                    data.as_ptr() as *const c_void
+                };
+                owned_i32.push(i32_off);
+                owned_u8.push(data);
+                vec![validity_ptr, op, dp]
+            }
+        };
+
+        let n_buffers = buffers.len() as i64;
+        let mut child_priv = Box::new(RustArrowArrayPrivate {
+            _buffers: buffers,
+            _owned_u8: owned_u8,
+            _owned_i64: owned_i64,
+            _owned_f64: owned_f64,
+            _owned_i32: owned_i32,
+            _children_ptrs: Vec::new(),
+            _children_boxes: Vec::new(),
+        });
+        let child = Box::new(treedb_sys::ArrowArray {
+            length: rows as i64,
+            null_count,
+            offset: 0,
+            n_buffers,
+            n_children: 0,
+            buffers: child_priv._buffers.as_mut_ptr(),
+            children: ptr::null_mut(),
+            dictionary: ptr::null_mut(),
+            release: Some(rust_arrow_array_release),
+            private_data: Box::into_raw(child_priv) as *mut c_void,
+        });
+        let ptr = Box::into_raw(child);
+        children_ptrs.push(ptr);
+        children_boxes.push(Box::from_raw(ptr));
+    }
+
+    let mut root_priv = Box::new(RustArrowArrayPrivate {
+        _buffers: vec![ptr::null()],
+        _owned_u8: Vec::new(),
+        _owned_i64: Vec::new(),
+        _owned_f64: Vec::new(),
+        _owned_i32: Vec::new(),
+        _children_ptrs: children_ptrs,
+        _children_boxes: children_boxes,
+    });
+    (*out).length = rows as i64;
+    (*out).null_count = 0;
+    (*out).offset = 0;
+    (*out).n_buffers = 1;
+    (*out).n_children = root_priv._children_ptrs.len() as i64;
+    (*out).buffers = root_priv._buffers.as_mut_ptr();
+    (*out).children = if root_priv._children_ptrs.is_empty() {
+        ptr::null_mut()
+    } else {
+        root_priv._children_ptrs.as_mut_ptr()
+    };
+    (*out).dictionary = ptr::null_mut();
+    (*out).release = Some(rust_arrow_array_release);
+    (*out).private_data = Box::into_raw(root_priv) as *mut c_void;
+    0
+}
+
+unsafe extern "C" fn rust_batch_stream_get_last_error(
+    stream: *mut treedb_sys::ArrowArrayStream,
+) -> *const c_char {
+    if stream.is_null() || (*stream).private_data.is_null() {
+        return ptr::null();
+    }
+    let st = &*((*stream).private_data as *mut RustColumnBatchStreamState);
+    st.last_error
+        .as_ref()
+        .map(|s| s.as_ptr())
+        .unwrap_or(ptr::null())
+}
+
+unsafe extern "C" fn rust_batch_stream_release(stream: *mut treedb_sys::ArrowArrayStream) {
+    if stream.is_null() {
+        return;
+    }
+    let s = &mut *stream;
+    if s.release.is_none() {
+        return;
+    }
+    s.release = None;
+    if !s.private_data.is_null() {
+        drop(Box::from_raw(
+            s.private_data as *mut RustColumnBatchStreamState,
+        ));
+        s.private_data = ptr::null_mut();
+    }
+}
+
+#[inline]
+fn libc_einval() -> c_int {
+    22
 }
 
 #[cfg(test)]
@@ -474,5 +951,79 @@ mod tests {
         assert_eq!(decode_value(v, "").unwrap(), SqlValue::Float64(1.0));
         let iv: Value = serde_json::from_str("1").unwrap();
         assert_eq!(decode_value(iv, "").unwrap(), SqlValue::Int64(1));
+    }
+
+    #[test]
+    fn arrow_stream_from_column_batch_and_double_release() {
+        let batch = ColumnBatch {
+            num_rows: 3,
+            columns: vec![
+                ColumnBuffer {
+                    name: "id".to_string(),
+                    col_type: "BIGINT".to_string(),
+                    null_bitmap: Some(vec![0b010]), // row 1 null
+                    data: ColumnData::Int64(vec![10, 0, 30]),
+                },
+                ColumnBuffer {
+                    name: "flag".to_string(),
+                    col_type: "BOOLEAN".to_string(),
+                    null_bitmap: None,
+                    data: ColumnData::Bool(vec![true, false, true]),
+                },
+                ColumnBuffer {
+                    name: "label".to_string(),
+                    col_type: "TEXT".to_string(),
+                    null_bitmap: Some(vec![0b100]), // row 2 null
+                    data: ColumnData::Utf8 {
+                        offsets: vec![0, 2, 5, 5],
+                        data: b"hifoo".to_vec(),
+                    },
+                },
+            ],
+        };
+
+        let mut stream = ArrowArrayStream::from_column_batch(batch);
+        assert!(stream.is_valid());
+
+        let mut schema = stream.get_schema().unwrap();
+        assert_eq!(schema.n_children, 3);
+        unsafe {
+            assert_eq!(CStr::from_ptr(schema.format).to_str().unwrap(), "+s");
+            let c0 = &**schema.children;
+            assert_eq!(CStr::from_ptr(c0.name).to_str().unwrap(), "id");
+            assert_eq!(CStr::from_ptr(c0.format).to_str().unwrap(), "l");
+            // Double-release schema idempotency.
+            if let Some(rel) = schema.release {
+                rel(&mut schema);
+            }
+            assert!(schema.release.is_none());
+            if let Some(rel) = schema.release {
+                rel(&mut schema);
+            }
+        }
+
+        let mut arr = stream.get_next().unwrap().expect("expected first batch");
+        assert_eq!(arr.length, 3);
+        assert_eq!(arr.n_children, 3);
+        unsafe {
+            let c0 = &**arr.children;
+            assert_eq!(c0.null_count, 1);
+            let c1 = &**arr.children.add(1);
+            assert_eq!(c1.null_count, 0);
+            let c2 = &**arr.children.add(2);
+            assert_eq!(c2.null_count, 1);
+            if let Some(rel) = arr.release {
+                rel(&mut arr);
+            }
+            assert!(arr.release.is_none());
+        }
+
+        // End of stream.
+        assert!(stream.get_next().unwrap().is_none());
+        // Double-release stream idempotency.
+        stream.release();
+        assert!(!stream.is_valid());
+        stream.release();
+        assert!(!stream.is_valid());
     }
 }

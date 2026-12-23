@@ -54,3 +54,53 @@ def test_sql_param_and_copy_root_denial(tmp_path):
         assert c0["data"] == b"e1"
         assert c1["name"] == "ts" and c1["kind"] == "int64" and c1["null_bitmap"] is None
         assert int.from_bytes(c1["data"], "little", signed=True) == 42
+
+
+def test_execute_arrow_and_columnar_read_only(tmp_path):
+    db_dir = tmp_path / "arrow_col"
+    with treedb.open(str(db_dir), sizing="columnar") as db:
+        db.execute(
+            "CREATE TABLE events ("
+            "  i BIGINT, f DOUBLE, b BOOLEAN, s TEXT"
+            ") ENGINE = column WITH (omit_primary_key_index = true) ORDER BY (i)"
+        )
+        db.execute(
+            "INSERT INTO events (i, f, b, s) VALUES "
+            "(1, 1.5, true, 'alpha'), "
+            "(2, NULL, false, 'beta'), "
+            "(3, 3.25, NULL, NULL)"
+        )
+        db.checkpoint()
+
+    # Reopen columnar DB read-only: SELECT works, writes raise UnsupportedError.
+    with treedb.open(str(db_dir), sizing="columnar", read_only=True) as ro:
+        assert ro.execute("SELECT COUNT(*) FROM events").fetchall() == [(3,)]
+        with pytest.raises(treedb.UnsupportedError):
+            ro.execute("INSERT INTO events (i, f, b, s) VALUES (4, 4.0, true, 'x')")
+        with pytest.raises(treedb.UnsupportedError):
+            ro.checkpoint()
+
+        stream = ro.execute_arrow("SELECT i, f, b, s FROM events")
+        pa = pytest.importorskip("pyarrow")
+        tbl = pa.table(stream)
+        assert tbl.num_rows == 3
+        assert tbl.column_names == ["i", "f", "b", "s"]
+        assert tbl.to_pydict() == {
+            "i": [1, 2, 3],
+            "f": [1.5, None, 3.25],
+            "b": [True, False, None],
+            "s": ["alpha", "beta", None],
+        }
+
+        # Consumed stream rejects a second export cleanly.
+        with pytest.raises(treedb.ClosedError):
+            stream.__arrow_c_stream__()
+
+        # Manual double-release is idempotent.
+        s2 = ro.execute_arrow("SELECT i FROM events")
+        s2.release()
+        s2.release()
+
+        # Filtered query (ErrColumnStreamUnsupported) falls back transparently.
+        tbl_filtered = pa.table(ro.execute_arrow("SELECT i, s FROM events WHERE i >= 2 ORDER BY i"))
+        assert tbl_filtered.to_pydict() == {"i": [2, 3], "s": ["beta", None]}

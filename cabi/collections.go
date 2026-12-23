@@ -32,6 +32,9 @@ func treedb_collection_create(rawDB C.uint64_t, metaJSON *C.char, outMetaJSON **
 			}
 			return statusErrInvalidArg, err
 		}
+		if h.isReadOnly() {
+			return statusErrUnsupported, errReadOnly
+		}
 		var meta collections.CollectionMeta
 		if err := json.Unmarshal([]byte(C.GoString(metaJSON)), &meta); err != nil {
 			return statusErrInvalidArg, fmt.Errorf("treedb: invalid collection metadata JSON: %w", err)
@@ -71,6 +74,9 @@ func treedb_collection_drop(rawDB C.uint64_t, name *C.char, outDropped *C.uint8_
 				return statusErrClosed, err
 			}
 			return statusErrInvalidArg, err
+		}
+		if h.isReadOnly() {
+			return statusErrUnsupported, errReadOnly
 		}
 		mgr, code, err := h.ensureCollectionManager()
 		if err != nil {
@@ -203,6 +209,9 @@ func treedb_collection_insert(rawCol C.uint64_t, id *C.uint8_t, idLen C.size_t, 
 		if err != nil {
 			return statusErrClosed, err
 		}
+		if ch.parent.isReadOnly() {
+			return statusErrUnsupported, errReadOnly
+		}
 		idBytes, err := cBytesSlice(id, idLen)
 		if err != nil {
 			if errors.Is(err, treedb.ErrClosed) {
@@ -282,6 +291,9 @@ func treedb_collection_delete(rawCol C.uint64_t, id *C.uint8_t, idLen C.size_t, 
 		col, err := ch.activeCol()
 		if err != nil {
 			return statusErrClosed, err
+		}
+		if ch.parent.isReadOnly() {
+			return statusErrUnsupported, errReadOnly
 		}
 		idBytes, err := cBytesSlice(id, idLen)
 		if err != nil {

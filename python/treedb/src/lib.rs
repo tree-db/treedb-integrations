@@ -7,9 +7,104 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
 
 use treedb_embedded::{
-    ColumnData, ColumnStoreCompactOptions, Database as RustDB, IngestOptions, OpenOptions,
-    Profile, Sizing, SqlParam, SqlValue, StatusCode,
+    ArrowArrayStream, ColumnData, ColumnStoreCompactOptions, Database as RustDB, IngestOptions,
+    OpenOptions, Profile, RawArrowArrayStream, Sizing, SqlParam, SqlValue, StatusCode,
 };
+
+const ARROW_STREAM_CAPSULE_NAME: &[u8] = b"arrow_array_stream\0";
+
+unsafe extern "C" fn arrow_stream_capsule_destructor(capsule: *mut pyo3::ffi::PyObject) {
+    let ptr = pyo3::ffi::PyCapsule_GetPointer(
+        capsule,
+        ARROW_STREAM_CAPSULE_NAME.as_ptr() as *const std::os::raw::c_char,
+    );
+    if ptr.is_null() {
+        pyo3::ffi::PyErr_Clear();
+        return;
+    }
+    let mut boxed = Box::from_raw(ptr as *mut RawArrowArrayStream);
+    if let Some(rel) = boxed.release.take() {
+        rel(&mut *boxed);
+    }
+}
+
+#[pyclass]
+pub struct ArrowStream {
+    inner: Mutex<Option<ArrowArrayStream>>,
+}
+
+#[pymethods]
+impl ArrowStream {
+    /// Arrow PyCapsule Interface (`__arrow_c_stream__`).
+    ///
+    /// Transfers ownership of the underlying `ArrowArrayStream` C struct into a
+    /// `PyCapsule` named `"arrow_array_stream"` for zero-copy consumption by
+    /// `pyarrow.table(stream)`, `pyarrow.RecordBatchReader.from_stream(stream)`,
+    /// Polars, or DuckDB.
+    #[pyo3(signature = (requested_schema = None))]
+    fn __arrow_c_stream__(
+        &self,
+        py: Python<'_>,
+        requested_schema: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyObject> {
+        let _ = requested_schema;
+        let stream = {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| TreeDBError::new_err("arrow stream mutex poisoned"))?;
+            guard
+                .take()
+                .ok_or_else(|| ClosedError::new_err("arrow stream already consumed or released"))?
+        };
+        let raw = stream.into_raw();
+        let boxed = Box::new(raw);
+        let ptr = Box::into_raw(boxed) as *mut std::ffi::c_void;
+        let capsule = unsafe {
+            let cap = pyo3::ffi::PyCapsule_New(
+                ptr,
+                ARROW_STREAM_CAPSULE_NAME.as_ptr() as *const std::os::raw::c_char,
+                Some(arrow_stream_capsule_destructor),
+            );
+            if cap.is_null() {
+                let mut b = Box::from_raw(ptr as *mut RawArrowArrayStream);
+                if let Some(rel) = b.release.take() {
+                    rel(&mut *b);
+                }
+                return Err(PyErr::fetch(py));
+            }
+            Bound::from_owned_ptr(py, cap)
+        };
+        Ok(capsule.unbind())
+    }
+
+    /// Idempotently releases the stream if it has not been consumed.
+    fn release(&self) -> PyResult<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| TreeDBError::new_err("arrow stream mutex poisoned"))?;
+        if let Some(mut stream) = guard.take() {
+            stream.release();
+        }
+        Ok(())
+    }
+
+    fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type = None, _exc_val = None, _tb = None))]
+    fn __exit__(
+        &self,
+        _exc_type: Option<PyObject>,
+        _exc_val: Option<PyObject>,
+        _tb: Option<PyObject>,
+    ) -> PyResult<bool> {
+        self.release()?;
+        Ok(false)
+    }
+}
 
 create_exception!(treedb, TreeDBError, PyException);
 create_exception!(treedb, InvalidArgumentError, TreeDBError);
@@ -790,6 +885,56 @@ impl Database {
         Ok(out.into_any().unbind())
     }
 
+    /// Execute a SQL query and return an `ArrowStream` implementing the Arrow
+    /// PyCapsule Interface (`__arrow_c_stream__`) for zero-copy consumption by
+    /// `pyarrow.table(stream)` / `pyarrow.RecordBatchReader.from_stream(stream)`.
+    ///
+    /// Uses `treedb_sql_query_arrow_stream` (backed by `sql.QueryColumnBatches`)
+    /// when eligible, and falls back transparently to `treedb_sql_query_columns`
+    /// when `StatusCode::Unsupported` is returned.
+    #[pyo3(signature = (sql, params = None))]
+    fn execute_arrow(
+        &self,
+        py: Python<'_>,
+        sql: String,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<ArrowStream> {
+        let mut decoded_params = Vec::new();
+        if let Some(seq) = params {
+            if seq.is_instance_of::<pyo3::types::PyString>()
+                || seq.is_instance_of::<PyBytes>()
+                || seq.is_instance_of::<pyo3::types::PyDict>()
+            {
+                return Err(InvalidArgumentError::new_err(
+                    "SQL params must be a positional sequence (e.g. list or tuple), not str/bytes/dict",
+                ));
+            }
+            for item in seq.try_iter()? {
+                decoded_params.push(py_to_sql_param(&item?)?);
+            }
+        }
+        let inner = Arc::clone(&self.inner);
+        let stream = py.allow_threads(move || {
+            let guard = inner
+                .lock()
+                .map_err(|_| TreeDBError::new_err("database mutex poisoned"))?;
+            let db = guard
+                .as_ref()
+                .ok_or_else(|| ClosedError::new_err("database is closed"))?;
+            match db.query_arrow_stream(&sql, &decoded_params) {
+                Ok(s) => Ok(s),
+                Err(err) if err.code == StatusCode::Unsupported => db
+                    .query_columns(&sql, &decoded_params)
+                    .map(ArrowArrayStream::from_column_batch)
+                    .map_err(map_err),
+                Err(err) => Err(map_err(err)),
+            }
+        })?;
+        Ok(ArrowStream {
+            inner: Mutex::new(Some(stream)),
+        })
+    }
+
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         let inner = Arc::clone(&self.inner);
         py.allow_threads(move || {
@@ -865,6 +1010,7 @@ fn _treedb(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Snapshot>()?;
     m.add_class::<Collection>()?;
     m.add_class::<QueryResult>()?;
+    m.add_class::<ArrowStream>()?;
     m.add("TreeDBError", py.get_type::<TreeDBError>())?;
     m.add("InvalidArgumentError", py.get_type::<InvalidArgumentError>())?;
     m.add("ClosedError", py.get_type::<ClosedError>())?;

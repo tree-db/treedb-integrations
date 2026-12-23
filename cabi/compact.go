@@ -189,6 +189,9 @@ func treedb_collection_column_store_compact(rawCol C.uint64_t, optsJSON *C.char,
 		if ch.parent.closed || ch.parent.mgr == nil {
 			return statusErrClosed, treedb.ErrClosed
 		}
+		if ch.parent.readOnly {
+			return statusErrUnsupported, errReadOnly
+		}
 		out, err := compactColumnStore(context.Background(), ch.col, opts, runAssetGC)
 		if err != nil {
 			if out.Compacted || out.NewGeneration > out.PreviousGeneration || out.RowsCompacted > 0 {

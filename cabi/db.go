@@ -42,6 +42,15 @@ type openOptionsJSON struct {
 	MaxMemoryBytes    int64    `json:"max_memory_bytes,omitempty"`
 }
 
+var errReadOnly = errors.New("treedb: database is open read-only")
+
+func (h *dbHandle) isReadOnly() bool {
+	h.mu.RLock()
+	ro := h.readOnly
+	h.mu.RUnlock()
+	return ro
+}
+
 func openDBFromJSON(raw string) (*dbHandle, int32, error) {
 	var cfg openOptionsJSON
 	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
@@ -96,16 +105,14 @@ func openDBFromJSON(raw string) (*dbHandle, int32, error) {
 	case "semantic":
 		opts = treedb.OptionsForSemantic(prof, dir)
 	case "columnar":
-		if cfg.ReadOnly {
-			return nil, statusErrUnsupported, errors.New("treedb: sizing=\"columnar\" requires a writable database")
-		}
 		opts = treedb.OptionsFor(prof, dir)
+		opts.ReadOnly = cfg.ReadOnly
 		backend, closeBackend, err := treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
 			return nil, mapGoErr(err), err
 		}
 		return &dbHandle{
-			readOnly:          false,
+			readOnly:          cfg.ReadOnly,
 			columnar:          true,
 			maxScanDocs:       cfg.MaxScanDocs,
 			maxMemoryBytes:    cfg.MaxMemoryBytes,
@@ -313,6 +320,9 @@ func treedb_db_checkpoint(rawDB C.uint64_t, outErr **C.char) C.int32_t {
 		if h.closed {
 			return statusErrClosed, treedb.ErrClosed
 		}
+		if h.readOnly {
+			return statusErrUnsupported, errReadOnly
+		}
 		if h.backend != nil {
 			if err := h.backend.Checkpoint(); err != nil {
 				return mapGoErr(err), err
@@ -347,6 +357,9 @@ func treedb_db_compact_storage(rawDB C.uint64_t, outStatsJSON **C.char, outErr *
 		defer h.mu.RUnlock()
 		if h.closed {
 			return statusErrClosed, treedb.ErrClosed
+		}
+		if h.readOnly {
+			return statusErrUnsupported, errReadOnly
 		}
 		if h.backend != nil {
 			stats, err := h.backend.CompactStorage(context.Background(), backenddb.CompactStorageOptions{

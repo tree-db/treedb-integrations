@@ -7,8 +7,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
 
 use treedb_embedded::{
-    ColumnStoreCompactOptions, Database as RustDB, IngestOptions, OpenOptions, Profile, Sizing,
-    SqlParam, SqlValue, StatusCode,
+    ColumnData, ColumnStoreCompactOptions, Database as RustDB, IngestOptions, OpenOptions,
+    Profile, Sizing, SqlParam, SqlValue, StatusCode,
 };
 
 create_exception!(treedb, TreeDBError, PyException);
@@ -632,6 +632,154 @@ impl Database {
                 cursor: 0,
             })
         }
+    }
+
+    /// Execute a SQL query using the zero-JSON binary columnar (`TDBC` v1) path.
+    /// Returns a dict with `num_rows` and `columns` (list of column dicts with
+    /// `name`, `type`, `kind`, `null_bitmap`, `data`, `offsets`).
+    /// Falls back transparently to JSON query (`kind == "mixed"`, `values` list)
+    /// if a column contains mixed runtime types.
+    #[pyo3(signature = (sql, params = None))]
+    fn execute_columns(
+        &self,
+        py: Python<'_>,
+        sql: String,
+        params: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyObject> {
+        let mut decoded_params = Vec::new();
+        if let Some(seq) = params {
+            if seq.is_instance_of::<pyo3::types::PyString>()
+                || seq.is_instance_of::<PyBytes>()
+                || seq.is_instance_of::<pyo3::types::PyDict>()
+            {
+                return Err(InvalidArgumentError::new_err(
+                    "SQL params must be a positional sequence (e.g. list or tuple), not str/bytes/dict",
+                ));
+            }
+            for item in seq.try_iter()? {
+                decoded_params.push(py_to_sql_param(&item?)?);
+            }
+        }
+        enum RawColumns {
+            Binary(treedb_embedded::ColumnBatch),
+            Mixed(treedb_embedded::QueryResult),
+        }
+        let inner = Arc::clone(&self.inner);
+        let result = py.allow_threads(move || {
+            let guard = inner
+                .lock()
+                .map_err(|_| TreeDBError::new_err("database mutex poisoned"))?;
+            let db = guard
+                .as_ref()
+                .ok_or_else(|| ClosedError::new_err("database is closed"))?;
+            match db.query_columns(&sql, &decoded_params) {
+                Ok(batch) => Ok(RawColumns::Binary(batch)),
+                Err(err) if err.code == StatusCode::Unsupported => {
+                    db.query(&sql, &decoded_params)
+                        .map(RawColumns::Mixed)
+                        .map_err(map_err)
+                }
+                Err(err) => Err(map_err(err)),
+            }
+        })?;
+
+        let out = pyo3::types::PyDict::new(py);
+        match result {
+            RawColumns::Binary(batch) => {
+                out.set_item("num_rows", batch.num_rows)?;
+                let cols = pyo3::types::PyList::empty(py);
+                for col in batch.columns {
+                    let cd = pyo3::types::PyDict::new(py);
+                    cd.set_item("name", col.name)?;
+                    cd.set_item("type", col.col_type)?;
+                    match col.null_bitmap {
+                        Some(bm) => cd.set_item("null_bitmap", PyBytes::new(py, &bm))?,
+                        None => cd.set_item("null_bitmap", py.None())?,
+                    }
+                    match col.data {
+                        ColumnData::Int64(vals) => {
+                            cd.set_item("kind", "int64")?;
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(
+                                    vals.as_ptr() as *const u8,
+                                    vals.len() * std::mem::size_of::<i64>(),
+                                )
+                            };
+                            cd.set_item("data", PyBytes::new(py, bytes))?;
+                            cd.set_item("offsets", py.None())?;
+                        }
+                        ColumnData::Float64(vals) => {
+                            cd.set_item("kind", "float64")?;
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(
+                                    vals.as_ptr() as *const u8,
+                                    vals.len() * std::mem::size_of::<f64>(),
+                                )
+                            };
+                            cd.set_item("data", PyBytes::new(py, bytes))?;
+                            cd.set_item("offsets", py.None())?;
+                        }
+                        ColumnData::Bool(vals) => {
+                            cd.set_item("kind", "bool")?;
+                            let raw: Vec<u8> = vals.into_iter().map(u8::from).collect();
+                            cd.set_item("data", PyBytes::new(py, &raw))?;
+                            cd.set_item("offsets", py.None())?;
+                        }
+                        ColumnData::Utf8 { offsets, data } => {
+                            cd.set_item("kind", "utf8")?;
+                            let off_bytes = unsafe {
+                                std::slice::from_raw_parts(
+                                    offsets.as_ptr() as *const u8,
+                                    offsets.len() * std::mem::size_of::<u32>(),
+                                )
+                            };
+                            cd.set_item("offsets", PyBytes::new(py, off_bytes))?;
+                            cd.set_item("data", PyBytes::new(py, &data))?;
+                        }
+                        ColumnData::Bytes { offsets, data } => {
+                            cd.set_item("kind", "bytes")?;
+                            let off_bytes = unsafe {
+                                std::slice::from_raw_parts(
+                                    offsets.as_ptr() as *const u8,
+                                    offsets.len() * std::mem::size_of::<u32>(),
+                                )
+                            };
+                            cd.set_item("offsets", PyBytes::new(py, off_bytes))?;
+                            cd.set_item("data", PyBytes::new(py, &data))?;
+                        }
+                    }
+                    cols.append(cd)?;
+                }
+                out.set_item("columns", cols)?;
+            }
+            RawColumns::Mixed(qr) => {
+                let num_rows = qr.rows.len();
+                let num_cols = qr.columns.len();
+                out.set_item("num_rows", num_rows)?;
+                let mut col_vecs: Vec<Vec<PyObject>> = (0..num_cols)
+                    .map(|_| Vec::with_capacity(num_rows))
+                    .collect();
+                for row in qr.rows {
+                    for (i, cell) in row.into_iter().enumerate() {
+                        if let Some(cv) = col_vecs.get_mut(i) {
+                            cv.push(sql_value_to_py(py, cell));
+                        }
+                    }
+                }
+                let cols = pyo3::types::PyList::empty(py);
+                for (c, vals) in qr.columns.into_iter().zip(col_vecs) {
+                    let cd = pyo3::types::PyDict::new(py);
+                    cd.set_item("name", c.name)?;
+                    cd.set_item("type", c.col_type)?;
+                    cd.set_item("kind", "mixed")?;
+                    cd.set_item("null_bitmap", py.None())?;
+                    cd.set_item("values", pyo3::types::PyList::new(py, vals)?)?;
+                    cols.append(cd)?;
+                }
+                out.set_item("columns", cols)?;
+            }
+        }
+        Ok(out.into_any().unbind())
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {

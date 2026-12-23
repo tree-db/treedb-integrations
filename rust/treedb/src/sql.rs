@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::db::Database;
 use crate::error::{Error, Result};
-use crate::ffi::{check_status, to_cstring, OwnedCString};
+use crate::ffi::{check_status, to_cstring, OwnedBytes, OwnedCString};
 use treedb_sys::*;
 
 #[derive(Debug, Clone)]
@@ -78,6 +78,175 @@ pub enum SqlValue {
 pub struct QueryResult {
     pub columns: Vec<SqlColumn>,
     pub rows: Vec<Vec<SqlValue>>,
+}
+
+/// Typed binary column payload decoded from `TDBC` v1 (`treedb_sql_query_columns`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColumnData {
+    Int64(Vec<i64>),
+    Float64(Vec<f64>),
+    Bool(Vec<bool>),
+    Utf8 { offsets: Vec<u32>, data: Vec<u8> },
+    Bytes { offsets: Vec<u32>, data: Vec<u8> },
+}
+
+#[derive(Debug, Clone)]
+pub struct ColumnBuffer {
+    pub name: String,
+    pub col_type: String,
+    /// Optional null bitmap, LSB-first (`1 = NULL, 0 = valid`), length `ceil(num_rows / 8)`.
+    pub null_bitmap: Option<Vec<u8>>,
+    pub data: ColumnData,
+}
+
+#[derive(Debug, Clone)]
+pub struct ColumnBatch {
+    pub num_rows: usize,
+    pub columns: Vec<ColumnBuffer>,
+}
+
+const COL_MAGIC: &[u8; 4] = b"TDBC";
+const COL_FORMAT_VERSION: u32 = 1;
+const COL_KIND_INT64: u8 = 1;
+const COL_KIND_FLOAT64: u8 = 2;
+const COL_KIND_BOOL: u8 = 3;
+const COL_KIND_UTF8: u8 = 4;
+const COL_KIND_BYTES: u8 = 5;
+
+fn read_u32_le(buf: &[u8], pos: &mut usize) -> Result<u32> {
+    let end = pos
+        .checked_add(4)
+        .filter(|&e| e <= buf.len())
+        .ok_or_else(|| Error::invalid_arg("truncated TDBC header/field"))?;
+    let val = u32::from_le_bytes(buf[*pos..end].try_into().unwrap());
+    *pos = end;
+    Ok(val)
+}
+
+fn read_bytes<'a>(buf: &'a [u8], pos: &mut usize, len: usize) -> Result<&'a [u8]> {
+    let end = pos
+        .checked_add(len)
+        .filter(|&e| e <= buf.len())
+        .ok_or_else(|| Error::invalid_arg("truncated TDBC payload"))?;
+    let slice = &buf[*pos..end];
+    *pos = end;
+    Ok(slice)
+}
+
+fn decode_column_batch(buf: &[u8]) -> Result<ColumnBatch> {
+    let mut pos = 0usize;
+    let magic = read_bytes(buf, &mut pos, 4)?;
+    if magic != COL_MAGIC {
+        return Err(Error::invalid_arg("invalid TDBC magic header"));
+    }
+    let version = read_u32_le(buf, &mut pos)?;
+    if version != COL_FORMAT_VERSION {
+        return Err(Error::invalid_arg(format!(
+            "unsupported TDBC version {version}, expected {COL_FORMAT_VERSION}"
+        )));
+    }
+    let num_cols = read_u32_le(buf, &mut pos)? as usize;
+    let num_rows = read_u32_le(buf, &mut pos)? as usize;
+    let bitmap_len = num_rows.div_ceil(8);
+
+    let mut columns = Vec::with_capacity(num_cols);
+    for _ in 0..num_cols {
+        let name_len = read_u32_le(buf, &mut pos)? as usize;
+        let name = std::str::from_utf8(read_bytes(buf, &mut pos, name_len)?)
+            .map_err(|e| Error::invalid_arg(format!("invalid UTF-8 column name: {e}")))?
+            .to_string();
+        let type_len = read_u32_le(buf, &mut pos)? as usize;
+        let col_type = std::str::from_utf8(read_bytes(buf, &mut pos, type_len)?)
+            .map_err(|e| Error::invalid_arg(format!("invalid UTF-8 column type: {e}")))?
+            .to_string();
+
+        let meta = read_bytes(buf, &mut pos, 2)?;
+        let kind = meta[0];
+        let has_nulls = meta[1];
+        let null_bitmap = match has_nulls {
+            0 => None,
+            1 => Some(read_bytes(buf, &mut pos, bitmap_len)?.to_vec()),
+            other => {
+                return Err(Error::invalid_arg(format!(
+                    "invalid TDBC has_nulls flag {other}"
+                )))
+            }
+        };
+
+        let data = match kind {
+            COL_KIND_INT64 => {
+                let raw = read_bytes(
+                    buf,
+                    &mut pos,
+                    num_rows
+                        .checked_mul(8)
+                        .ok_or_else(|| Error::invalid_arg("TDBC int64 size overflow"))?,
+                )?;
+                let mut vals = Vec::with_capacity(num_rows);
+                for chunk in raw.chunks_exact(8) {
+                    vals.push(i64::from_le_bytes(chunk.try_into().unwrap()));
+                }
+                ColumnData::Int64(vals)
+            }
+            COL_KIND_FLOAT64 => {
+                let raw = read_bytes(
+                    buf,
+                    &mut pos,
+                    num_rows
+                        .checked_mul(8)
+                        .ok_or_else(|| Error::invalid_arg("TDBC float64 size overflow"))?,
+                )?;
+                let mut vals = Vec::with_capacity(num_rows);
+                for chunk in raw.chunks_exact(8) {
+                    vals.push(f64::from_le_bytes(chunk.try_into().unwrap()));
+                }
+                ColumnData::Float64(vals)
+            }
+            COL_KIND_BOOL => {
+                let raw = read_bytes(buf, &mut pos, num_rows)?;
+                let vals = raw.iter().map(|&b| b != 0).collect();
+                ColumnData::Bool(vals)
+            }
+            COL_KIND_UTF8 | COL_KIND_BYTES => {
+                let off_len = num_rows
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(|| Error::invalid_arg("TDBC offset size overflow"))?;
+                let raw_off = read_bytes(buf, &mut pos, off_len)?;
+                let mut offsets = Vec::with_capacity(num_rows + 1);
+                for chunk in raw_off.chunks_exact(4) {
+                    offsets.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+                }
+                let payload_len = *offsets.last().unwrap_or(&0) as usize;
+                let payload = read_bytes(buf, &mut pos, payload_len)?.to_vec();
+                if kind == COL_KIND_UTF8 {
+                    ColumnData::Utf8 {
+                        offsets,
+                        data: payload,
+                    }
+                } else {
+                    ColumnData::Bytes {
+                        offsets,
+                        data: payload,
+                    }
+                }
+            }
+            other => {
+                return Err(Error::invalid_arg(format!(
+                    "unsupported TDBC column kind {other}"
+                )))
+            }
+        };
+
+        columns.push(ColumnBuffer {
+            name,
+            col_type,
+            null_bitmap,
+            data,
+        });
+    }
+
+    Ok(ColumnBatch { num_rows, columns })
 }
 
 #[derive(Deserialize)]
@@ -205,12 +374,84 @@ impl Database {
             rows,
         })
     }
+
+    /// Execute a SQL query using the zero-JSON binary columnar (`TDBC` v1) path.
+    /// Returns `StatusCode::Unsupported` for rare mixed-type columns so callers
+    /// can fall back cleanly to [`Database::query`].
+    pub fn query_columns(&self, sql: &str, params: &[SqlParam]) -> Result<ColumnBatch> {
+        let c_sql = to_cstring(sql)?;
+        let params_json = encode_params(params)?;
+        let c_params = to_cstring(&params_json)?;
+        let mut out_buf = ptr::null_mut();
+        let mut out_len = 0usize;
+        let mut err = ptr::null_mut();
+        let rc = unsafe {
+            treedb_sql_query_columns(
+                self.handle,
+                c_sql.as_ptr(),
+                c_params.as_ptr(),
+                &mut out_buf,
+                &mut out_len,
+                &mut err,
+            )
+        };
+        let guard = OwnedBytes::from_raw(out_buf, out_len);
+        check_status(rc, err)?;
+        let raw = guard.into_vec();
+        decode_column_batch(&raw)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn decodes_tdbc_v1_batch() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"TDBC");
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes()); // 2 cols
+        buf.extend_from_slice(&2u32.to_le_bytes()); // 2 rows
+        // col 0: id BIGINT, null row 1
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(b"id");
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(b"BIGINT");
+        buf.push(COL_KIND_INT64);
+        buf.push(1); // has_nulls
+        buf.push(0b10); // row 1 is null
+        buf.extend_from_slice(&42i64.to_le_bytes());
+        buf.extend_from_slice(&0i64.to_le_bytes());
+        // col 1: name TEXT, no nulls
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(b"name");
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(b"TEXT");
+        buf.push(COL_KIND_UTF8);
+        buf.push(0); // no nulls
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&5u32.to_le_bytes());
+        buf.extend_from_slice(b"hifoo");
+
+        let batch = decode_column_batch(&buf).unwrap();
+        assert_eq!(batch.num_rows, 2);
+        assert_eq!(batch.columns.len(), 2);
+        assert_eq!(batch.columns[0].name, "id");
+        assert_eq!(batch.columns[0].null_bitmap, Some(vec![0b10]));
+        assert_eq!(batch.columns[0].data, ColumnData::Int64(vec![42, 0]));
+        assert_eq!(batch.columns[1].name, "name");
+        assert_eq!(batch.columns[1].null_bitmap, None);
+        assert_eq!(
+            batch.columns[1].data,
+            ColumnData::Utf8 {
+                offsets: vec![0, 2, 5],
+                data: b"hifoo".to_vec(),
+            }
+        );
+    }
 
     #[test]
     fn decodes_tagged_non_finite_floats() {

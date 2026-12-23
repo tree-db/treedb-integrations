@@ -160,7 +160,11 @@ func (h *dbHandle) close() error {
 		return nil
 	}
 	h.closed = true
-	var sqlErr, mgrErr, dbErr error
+	var sqlErr, arrowSQLErr, mgrErr, dbErr error
+	if h.arrowSQLDB != nil {
+		arrowSQLErr = h.arrowSQLDB.Close()
+		h.arrowSQLDB = nil
+	}
 	if h.sqlDB != nil {
 		sqlErr = h.sqlDB.Close()
 		h.sqlDB = nil
@@ -179,7 +183,7 @@ func (h *dbHandle) close() error {
 		dbErr = h.db.Close()
 		h.db = nil
 	}
-	return errors.Join(sqlErr, mgrErr, backendErr, dbErr)
+	return errors.Join(sqlErr, arrowSQLErr, mgrErr, backendErr, dbErr)
 }
 
 var errColumnarKVUnsupported = errors.New("treedb: raw KV operations are unsupported on sizing=\"columnar\" (use collections or SQL)")
@@ -253,6 +257,38 @@ func (h *dbHandle) ensureSQLDB() (*stdsql.DB, int32, error) {
 	}
 	h.sqlDB = tdsql.OpenDB(mgr, opts...)
 	return h.sqlDB, statusOK, nil
+}
+
+// ensureArrowSQLDB returns a *sql.DB suitable for tdsql.QueryColumnBatches.
+// When the caller explicitly set max_scan_docs or max_memory_bytes, it reuses
+// h.sqlDB so QueryColumnBatches honors those limits (failing closed with
+// ErrColumnStreamUnsupported). Otherwise it opens a separate handle without the
+// synthetic columnar QueryReady defaults that would disable direct streaming.
+func (h *dbHandle) ensureArrowSQLDB() (*stdsql.DB, int32, error) {
+	h.mu.RLock()
+	hasExplicitLimits := h.maxScanDocs > 0 || h.maxMemoryBytes > 0
+	h.mu.RUnlock()
+	if hasExplicitLimits {
+		return h.ensureSQLDB()
+	}
+	mgr, code, err := h.ensureCollectionManager()
+	if err != nil {
+		return nil, code, err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || (h.db == nil && h.backend == nil) {
+		return nil, statusErrClosed, treedb.ErrClosed
+	}
+	if h.arrowSQLDB != nil {
+		return h.arrowSQLDB, statusOK, nil
+	}
+	var opts []tdsql.Option
+	if h.allowCopyFromFile {
+		opts = append(opts, tdsql.WithAllowCopyFromFile(true), tdsql.WithCopyFromRoots(h.copyFromRoots))
+	}
+	h.arrowSQLDB = tdsql.OpenDB(mgr, opts...)
+	return h.arrowSQLDB, statusOK, nil
 }
 
 //export treedb_abi_version

@@ -143,8 +143,9 @@ type dbHandle struct {
 	backend           *backenddb.DB
 	closeBackend      func() error
 	// Reserved for C3/C4 lazy semantic & SQL ownership.
-	mgr   *collections.CollectionManager
-	sqlDB *stdsql.DB
+	mgr        *collections.CollectionManager
+	sqlDB      *stdsql.DB
+	arrowSQLDB *stdsql.DB
 }
 
 type batchHandle struct {

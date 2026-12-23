@@ -399,6 +399,41 @@ func (h *dbHandle) withSQLDB(fn func(*sql.DB) (int32, error)) (int32, error) {
 	return fn(h.sqlDB)
 }
 
+func (h *dbHandle) withArrowSQLDB(fn func(*sql.DB) (int32, error)) (int32, error) {
+	h.mu.RLock()
+	if h.closed || (h.db == nil && h.backend == nil) {
+		h.mu.RUnlock()
+		return statusErrClosed, errors.New("treedb: database is closed")
+	}
+	useMain := h.maxScanDocs > 0 || h.maxMemoryBytes > 0
+	if useMain && h.sqlDB != nil {
+		defer h.mu.RUnlock()
+		return fn(h.sqlDB)
+	}
+	if !useMain && h.arrowSQLDB != nil {
+		defer h.mu.RUnlock()
+		return fn(h.arrowSQLDB)
+	}
+	h.mu.RUnlock()
+
+	if _, code, err := h.ensureArrowSQLDB(); err != nil {
+		return code, err
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.closed || (h.db == nil && h.backend == nil) {
+		return statusErrClosed, errors.New("treedb: database is closed")
+	}
+	target := h.arrowSQLDB
+	if h.maxScanDocs > 0 || h.maxMemoryBytes > 0 {
+		target = h.sqlDB
+	}
+	if target == nil {
+		return statusErrClosed, errors.New("treedb: database is closed")
+	}
+	return fn(target)
+}
+
 //export treedb_sql_exec_json
 func treedb_sql_exec_json(rawDB C.uint64_t, sqlText *C.char, paramsJSON *C.char, outJSON **C.char, outErr **C.char) C.int32_t {
 	if outJSON != nil {
@@ -478,7 +513,7 @@ func treedb_sql_query_json(rawDB C.uint64_t, sqlText *C.char, paramsJSON *C.char
 			return statusErrInvalidArg, err
 		}
 		return h.withSQLDB(func(sqlDB *sql.DB) (int32, error) {
-			if h.isReadOnly() && !isReadOnlySQL(query) {
+			if h.readOnly && !isReadOnlySQL(query) {
 				return statusErrUnsupported, errReadOnly
 			}
 			rows, err := sqlDB.QueryContext(context.Background(), query, params...)
@@ -898,7 +933,7 @@ func treedb_sql_query_columns(rawDB C.uint64_t, sqlText *C.char, paramsJSON *C.c
 			return statusErrInvalidArg, err
 		}
 		return h.withSQLDB(func(sqlDB *sql.DB) (int32, error) {
-			if h.isReadOnly() && !isReadOnlySQL(query) {
+			if h.readOnly && !isReadOnlySQL(query) {
 				return statusErrUnsupported, errReadOnly
 			}
 			buf, code, err := querySQLColumnsBytes(sqlDB, query, params)
@@ -1662,8 +1697,8 @@ func treedb_sql_query_arrow_stream(rawDB C.uint64_t, sqlText *C.char, paramsJSON
 		if err != nil {
 			return statusErrInvalidArg, err
 		}
-		return h.withSQLDB(func(sqlDB *sql.DB) (int32, error) {
-			if h.isReadOnly() && !isReadOnlySQL(query) {
+		return h.withArrowSQLDB(func(sqlDB *sql.DB) (int32, error) {
+			if h.readOnly && !isReadOnlySQL(query) {
 				return statusErrUnsupported, errReadOnly
 			}
 			st, code, err := openArrowStream(sqlDB, query, params)

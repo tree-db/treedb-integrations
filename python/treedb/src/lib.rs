@@ -23,7 +23,7 @@ unsafe extern "C" fn arrow_stream_capsule_destructor(capsule: *mut pyo3::ffi::Py
         return;
     }
     let mut boxed = Box::from_raw(ptr as *mut RawArrowArrayStream);
-    if let Some(rel) = boxed.release.take() {
+    if let Some(rel) = boxed.release {
         rel(&mut *boxed);
     }
 }
@@ -68,7 +68,7 @@ impl ArrowStream {
             );
             if cap.is_null() {
                 let mut b = Box::from_raw(ptr as *mut RawArrowArrayStream);
-                if let Some(rel) = b.release.take() {
+                if let Some(rel) = b.release {
                     rel(&mut *b);
                 }
                 return Err(PyErr::fetch(py));

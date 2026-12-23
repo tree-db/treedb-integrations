@@ -505,7 +505,7 @@ impl ArrowArrayStream {
 
     /// Explicitly releases the underlying stream idempotently.
     pub fn release(&mut self) {
-        if let Some(rel) = self.raw.release.take() {
+        if let Some(rel) = self.raw.release {
             unsafe { rel(&mut self.raw) };
         }
         self.raw = treedb_sys::ArrowArrayStream::default();
@@ -1025,5 +1025,43 @@ mod tests {
         assert!(!stream.is_valid());
         stream.release();
         assert!(!stream.is_valid());
+    }
+
+    #[test]
+    fn arrow_stream_release_invokes_callback_with_non_null_release_field() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct Probe {
+            calls: AtomicUsize,
+            saw_release_set: AtomicBool,
+        }
+
+        unsafe extern "C" fn probe_release(stream: *mut treedb_sys::ArrowArrayStream) {
+            if stream.is_null() || (*stream).release.is_none() {
+                return;
+            }
+            let probe = &*((*stream).private_data as *const Probe);
+            probe.saw_release_set.store(true, Ordering::SeqCst);
+            probe.calls.fetch_add(1, Ordering::SeqCst);
+            (*stream).release = None;
+            (*stream).private_data = ptr::null_mut();
+        }
+
+        let probe = Box::new(Probe {
+            calls: AtomicUsize::new(0),
+            saw_release_set: AtomicBool::new(false),
+        });
+        let probe_ptr: *const Probe = &*probe;
+        let mut stream = ArrowArrayStream {
+            raw: treedb_sys::ArrowArrayStream {
+                release: Some(probe_release),
+                private_data: probe_ptr as *mut c_void,
+                ..Default::default()
+            },
+        };
+        stream.release();
+        stream.release();
+        assert!(unsafe { (*probe_ptr).saw_release_set.load(Ordering::SeqCst) });
+        assert_eq!(unsafe { (*probe_ptr).calls.load(Ordering::SeqCst) }, 1);
     }
 }

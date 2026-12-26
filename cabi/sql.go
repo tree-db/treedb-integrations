@@ -1797,7 +1797,7 @@ func startArrowStreamProducer(parent *dbHandle, sqlDB *sql.DB, query string, par
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	batchCh := make(chan *arrowOwnedBatch, 2)
+	batchCh := make(chan *arrowOwnedBatch, 16)
 	doneCh := make(chan struct{})
 	firstCh := make(chan arrowFirstEvent, 1)
 
@@ -1822,8 +1822,13 @@ func startArrowStreamProducer(parent *dbHandle, sqlDB *sql.DB, query string, par
 		}()
 		defer close(batchCh)
 
-		var sentFirst bool
-		err := tdsql.QueryColumnBatches(ctx, sqlDB, query, params, func(batch *tdsql.ColumnBatch) error {
+		var (
+			firstMu   sync.Mutex
+			sentFirst bool
+		)
+		err := tdsql.QueryColumnBatchesWithOptions(ctx, sqlDB, query, params, tdsql.ColumnStreamOptions{
+			ConcurrentEmit: true,
+		}, func(batch *tdsql.ColumnBatch) error {
 			if batch == nil {
 				return nil
 			}
@@ -1831,8 +1836,13 @@ func startArrowStreamProducer(parent *dbHandle, sqlDB *sql.DB, query string, par
 			if copyErr != nil {
 				return copyErr
 			}
-			if !sentFirst {
+			firstMu.Lock()
+			isFirst := !sentFirst
+			if isFirst {
 				sentFirst = true
+			}
+			firstMu.Unlock()
+			if isFirst {
 				firstCh <- arrowFirstEvent{batch: owned, schemas: schemas}
 				return nil
 			}

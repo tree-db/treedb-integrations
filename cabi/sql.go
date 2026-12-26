@@ -880,6 +880,15 @@ func (c *colBuilder) appendValue(v any, rowIdx int) error {
 			c.b = append(c.b, 0)
 		}
 	case string:
+		if c.kind == colKindUint64 || (c.kind == colKindMixed && isUnsignedSQLType(c.colType)) {
+			if u, err := strconv.ParseUint(x, 10, 64); err == nil {
+				if err := c.ensureKind(colKindUint64, rowIdx); err != nil {
+					return err
+				}
+				c.u64 = append(c.u64, u)
+				return nil
+			}
+		}
 		if err := c.ensureKind(colKindUTF8, rowIdx); err != nil {
 			return err
 		}

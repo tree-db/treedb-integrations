@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -718,5 +719,22 @@ SELECT 1;`,
 	}
 	if got := arrowFormatForSQLType("BIGINT"); got != "l" {
 		t.Errorf("arrowFormatForSQLType(BIGINT) = %q, want l", got)
+	}
+
+	// Verify colBuilder preserves UBIGINT values > math.MaxInt64 returned as
+	// decimal strings by treedb/sql's database/sql driver alongside int64 values.
+	col := &colBuilder{name: "u", colType: "UBIGINT"}
+	high := uint64(math.MaxInt64) + 43
+	if err := col.appendValue(int64(1), 0); err != nil {
+		t.Fatalf("appendValue(1): %v", err)
+	}
+	if err := col.appendValue(strconv.FormatUint(high, 10), 1); err != nil {
+		t.Fatalf("appendValue(high): %v", err)
+	}
+	if err := col.appendValue(int64(0), 2); err != nil {
+		t.Fatalf("appendValue(0): %v", err)
+	}
+	if col.kind != colKindUint64 || len(col.u64) != 3 || col.u64[0] != 1 || col.u64[1] != high || col.u64[2] != 0 {
+		t.Fatalf("col = kind=%d u64=%v, want kind=%d [1 %d 0]", col.kind, col.u64, colKindUint64, high)
 	}
 }

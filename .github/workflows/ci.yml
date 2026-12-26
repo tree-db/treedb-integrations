@@ -119,3 +119,25 @@ jobs:
           cd python/treedb
           TREEDB_CABI_DIR="$PWD/../../cabi/dist" LD_LIBRARY_PATH="$PWD/../../cabi/dist" maturin develop --release
           LD_LIBRARY_PATH="$PWD/../../cabi/dist" pytest -v
+
+  tdb1-conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.0"
+          cache: false
+      - name: Cache Go modules
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: gomod-tdb1-${{ runner.os }}-${{ runner.arch }}-go1.26.0-${{ hashFiles('conformance/tdb1/go.sum') }}
+          restore-keys: |
+            gomod-tdb1-${{ runner.os }}-${{ runner.arch }}-go1.26.0-
+      - name: Vet and verify TDB1 conformance suite & test server
+        run: |
+          cd conformance/tdb1
+          CGO_ENABLED=0 go vet -trimpath ./...
+          CGO_ENABLED=1 go test -trimpath -race -count=1 -v ./...

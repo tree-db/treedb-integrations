@@ -58,6 +58,9 @@ const (
 	errUnsupportedFeature = 3
 	errInvalidCommand     = 6
 	errResourceExhausted  = 16
+
+	defaultMaxByteVectorItems = 1 << 20
+	defaultMaxByteVectorBytes = uint64(64 << 20)
 )
 
 type vectorFile struct {
@@ -131,6 +134,8 @@ type byteVectorValidVec struct {
 
 type byteVectorInvalidVec struct {
 	Name                  string `json:"name"`
+	MaxItems              int    `json:"max_items,omitempty"`
+	MaxBytes              uint64 `json:"max_bytes,omitempty"`
 	Hex                   string `json:"hex"`
 	ErrorKind             string `json:"error_kind"`
 	ExpectedWireErrorCode uint64 `json:"expected_wire_error_code"`
@@ -331,10 +336,19 @@ func encodeByteVector(items [][]byte) []byte {
 	return out
 }
 
-func decodeByteVectorStrict(src []byte) ([][]byte, error) {
+func decodeByteVectorStrict(src []byte, maxItems int, maxBytes uint64) ([][]byte, error) {
+	if maxItems <= 0 {
+		maxItems = defaultMaxByteVectorItems
+	}
+	if maxBytes == 0 {
+		maxBytes = defaultMaxByteVectorBytes
+	}
 	count, off, err := decodeUvarintStrict(src)
 	if err != nil {
 		return nil, err
+	}
+	if count > uint64(maxItems) {
+		return nil, wireErr{errResourceExhausted, "byte-vector item count exceeds limit"}
 	}
 	if count > uint64(len(src)-off) {
 		return nil, wireErr{errMalformedFrame, "byte-vector count exceeds remaining bytes"}
@@ -347,10 +361,16 @@ func decodeByteVectorStrict(src []byte) ([][]byte, error) {
 			return nil, err
 		}
 		off += n
+		if l > maxBytes {
+			return nil, wireErr{errResourceExhausted, "byte-vector item length exceeds limit"}
+		}
 		if total+l < total {
 			return nil, wireErr{errMalformedFrame, "byte-vector length overflow"}
 		}
 		total += l
+		if total > maxBytes {
+			return nil, wireErr{errResourceExhausted, "byte-vector total bytes exceeds limit"}
+		}
 		lengths[i] = l
 	}
 	if total != uint64(len(src)-off) {
@@ -410,13 +430,19 @@ func decodeSectionsStrict(body []byte, maxSections int, maxSectionLen uint64, kn
 		}
 		payload := body[off : off+int(size)]
 		off += int(size)
+		if known != nil && !known[id] {
+			if flags&1 != 0 {
+				return nil, wireErr{errUnsupportedFeature, "unknown critical section"}
+			}
+			// Unknown non-critical sections are skipped before schema duplicate tracking
+			// (while still counting toward maxSections).
+			out = append(out, decodedSection{ID: id, Flags: flags, Payload: payload})
+			continue
+		}
 		if seen[id] {
 			return nil, wireErr{errInvalidCommand, "duplicate singleton section"}
 		}
 		seen[id] = true
-		if known != nil && !known[id] && flags&1 != 0 {
-			return nil, wireErr{errUnsupportedFeature, "unknown critical section"}
-		}
 		out = append(out, decodedSection{ID: id, Flags: flags, Payload: payload})
 	}
 	return out, nil
@@ -500,6 +526,7 @@ func newTestEnv(t *testing.T, maxFrameSize uint64) *testEnv {
 func startPipeConn(t *testing.T, srv *nativewire.Server) (net.Conn, <-chan error) {
 	t.Helper()
 	clientConn, serverConn := net.Pipe()
+	_ = clientConn.SetDeadline(time.Now().Add(5 * time.Second))
 	done := make(chan error, 1)
 	finished := make(chan struct{})
 	go func() {
@@ -790,7 +817,7 @@ func TestByteVectorVectors(t *testing.T) {
 			if !bytes.Equal(got, want) {
 				t.Fatalf("encodeByteVector = %x, want %x", got, want)
 			}
-			decoded, err := decodeByteVectorStrict(want)
+			decoded, err := decodeByteVectorStrict(want, 0, 0)
 			if err != nil {
 				t.Fatalf("decodeByteVectorStrict: %v", err)
 			}
@@ -812,8 +839,20 @@ func TestByteVectorVectors(t *testing.T) {
 	for _, vec := range vf.ByteVectorsInvalid {
 		t.Run("invalid/"+vec.Name, func(t *testing.T) {
 			raw := mustHex(t, vec.Hex)
-			if _, err := decodeByteVectorStrict(raw); err == nil {
+			_, err := decodeByteVectorStrict(raw, vec.MaxItems, vec.MaxBytes)
+			if err == nil {
 				t.Fatalf("expected decodeByteVectorStrict(%x) to fail", raw)
+			}
+			var we wireErr
+			if !errors.As(err, &we) || we.code != vec.ExpectedWireErrorCode {
+				t.Fatalf("got error %v, want wire code %d", err, vec.ExpectedWireErrorCode)
+			}
+
+			// Vectors with custom small limit overrides cannot be asserted against the
+			// server's fixed 1<<20 / 64 MiB defaults; default limit enforcement is
+			// verified directly in default_max_items_1m_plus_1_rejected below.
+			if vec.MaxItems != 0 || vec.MaxBytes != 0 {
+				return
 			}
 
 			// Verify live server rejects malformed byte vector in SectionDocumentIDs (102).
@@ -856,6 +895,54 @@ func TestByteVectorVectors(t *testing.T) {
 			}
 		})
 	}
+
+	// Verify default max_byte_vector_items (1<<20) enforcement against both the
+	// reference decoder and live nativewire.Server using a compact zero-length table.
+	t.Run("default_max_items_1m_plus_1_rejected", func(t *testing.T) {
+		overCount := uint64(defaultMaxByteVectorItems + 1)
+		raw := make([]byte, 0, 4+int(overCount))
+		raw = binary.AppendUvarint(raw, overCount)
+		raw = append(raw, make([]byte, int(overCount))...)
+
+		_, err := decodeByteVectorStrict(raw, 0, 0)
+		var we wireErr
+		if !errors.As(err, &we) || we.code != errResourceExhausted {
+			t.Fatalf("decodeByteVectorStrict got %v, want ErrResourceExhausted (%d)", err, errResourceExhausted)
+		}
+
+		conn, _ := startPipeConn(t, env.server)
+		sendHelloRaw(t, conn)
+		var body []byte
+		cmdPayload := append(append(binary.AppendUvarint(nil, 50), 1), 0)
+		body = appendSection(body, sectionCommandHeader, 0, cmdPayload)
+		body = appendSection(body, sectionCollectionRef, 0, append([]byte{1}, "docs"...))
+		body = appendSection(body, sectionDocumentIDs, 0, raw)
+		req := append(encodeHeader(decodedHeader{
+			VersionMajor: tdb1VersionMajor,
+			VersionMinor: tdb1VersionMinor,
+			FrameType:    frameTypeRequest,
+			RequestID:    2,
+			BodyLen:      uint64(len(body)),
+		}), body...)
+		if _, err := conn.Write(req); err != nil {
+			t.Fatalf("write over-cap byte vector REQUEST: %v", err)
+		}
+		hdr, respBody, _, err := readRawFrame(conn, 16<<20)
+		if err != nil {
+			t.Fatalf("read ERROR frame: %v", err)
+		}
+		if hdr.FrameType != frameTypeError {
+			t.Fatalf("expected FrameError (6), got %d", hdr.FrameType)
+		}
+		secs, err := decodeSectionsStrict(respBody, 64, 16<<20, nil)
+		if err != nil || len(secs) != 1 || secs[0].ID != sectionError {
+			t.Fatalf("unexpected error sections: %+v err=%v", secs, err)
+		}
+		code, _, msg, err := decodeErrorSection(secs[0].Payload)
+		if err != nil || code != errResourceExhausted {
+			t.Fatalf("server returned error code %d (%q) err=%v, want %d", code, msg, err, errResourceExhausted)
+		}
+	})
 }
 
 func TestSectionEnvelopeVectors(t *testing.T) {
@@ -892,6 +979,36 @@ func TestSectionEnvelopeVectors(t *testing.T) {
 	if _, err := env.manager.CreateCollection(&collections.CollectionMeta{Name: "docs"}); err != nil {
 		t.Fatalf("CreateCollection: %v", err)
 	}
+
+	// Verify live server skips repeated unknown non-critical sections (two id=999, flags=0) on CommandGetMany.
+	t.Run("live_repeated_unknown_non_critical_sections_skipped", func(t *testing.T) {
+		conn, _ := startPipeConn(t, env.server)
+		sendHelloRaw(t, conn)
+		var body []byte
+		cmdPayload := append(append(binary.AppendUvarint(nil, 50), 1), 0)
+		body = appendSection(body, sectionCommandHeader, 0, cmdPayload)
+		body = appendSection(body, sectionCollectionRef, 0, append([]byte{1}, "docs"...))
+		body = appendSection(body, sectionDocumentIDs, 0, encodeByteVector(nil))
+		body = appendSection(body, 999, 0, []byte{0xde, 0xad, 0xbe, 0xef})
+		body = appendSection(body, 999, 0, []byte{0xca, 0xfe})
+		req := append(encodeHeader(decodedHeader{
+			VersionMajor: tdb1VersionMajor,
+			VersionMinor: tdb1VersionMinor,
+			FrameType:    frameTypeRequest,
+			RequestID:    2,
+			BodyLen:      uint64(len(body)),
+		}), body...)
+		if _, err := conn.Write(req); err != nil {
+			t.Fatalf("write request: %v", err)
+		}
+		hdr, _, _, err := readRawFrame(conn, 16<<20)
+		if err != nil {
+			t.Fatalf("read response: %v", err)
+		}
+		if hdr.FrameType != frameTypeResponse {
+			t.Fatalf("expected FrameResponse (4), got %d", hdr.FrameType)
+		}
+	})
 
 	// Verify live server skips unknown non-critical section (id=999, flags=0) on CommandGetMany.
 	t.Run("live_unknown_non_critical_section_skipped", func(t *testing.T) {
@@ -1138,7 +1255,7 @@ func TestWireCapturedFrames(t *testing.T) {
 		if !bytes.Equal(secMap[sectionPresenceBitmap], []byte{0x01}) {
 			t.Fatalf("presence bitmap = %x, want 01", secMap[sectionPresenceBitmap])
 		}
-		gotDocs, err := decodeByteVectorStrict(secMap[sectionDocuments])
+		gotDocs, err := decodeByteVectorStrict(secMap[sectionDocuments], 0, 0)
 		if err != nil {
 			t.Fatalf("decode SectionDocuments: %v", err)
 		}
@@ -1221,7 +1338,7 @@ func TestWireCapturedFrames(t *testing.T) {
 		if !bytes.Equal(secMap[sectionPresenceBitmap], []byte{0x01}) {
 			t.Fatalf("presence bitmap = %x, want 01", secMap[sectionPresenceBitmap])
 		}
-		gotDocs, err := decodeByteVectorStrict(secMap[sectionDocuments])
+		gotDocs, err := decodeByteVectorStrict(secMap[sectionDocuments], 0, 0)
 		if err != nil {
 			t.Fatalf("decode GetMany v2 SectionDocuments: %v", err)
 		}
@@ -1257,6 +1374,24 @@ func TestTDB1TestServerEndToEnd(t *testing.T) {
 		t.Fatalf("start tdb1-testserver: %v", err)
 	}
 
+	var (
+		waitOnce sync.Once
+		waitErr  error
+	)
+	reap := func(forceKill bool) error {
+		waitOnce.Do(func() {
+			_ = stdin.Close()
+			if forceKill {
+				cancel()
+			}
+			waitErr = cmd.Wait()
+		})
+		return waitErr
+	}
+	t.Cleanup(func() {
+		_ = reap(true)
+	})
+
 	lineCh := make(chan string, 1)
 	readErrCh := make(chan error, 1)
 	go func() {
@@ -1272,9 +1407,10 @@ func TestTDB1TestServerEndToEnd(t *testing.T) {
 	select {
 	case readyLine = <-lineCh:
 	case readErr := <-readErrCh:
+		_ = reap(true)
 		t.Fatalf("read readiness line: %v (stderr=%s)", readErr, stderr.String())
 	case <-time.After(10 * time.Second):
-		_ = stdin.Close()
+		_ = reap(true)
 		t.Fatalf("timed out waiting for tdb1-testserver readiness line (stderr=%s)", stderr.String())
 	}
 
@@ -1336,10 +1472,39 @@ func TestTDB1TestServerEndToEnd(t *testing.T) {
 	}
 
 	// 3. Close stdin and verify clean shutdown (exit code 0).
+	if err := reap(false); err != nil {
+		t.Fatalf("tdb1-testserver exited with error after stdin EOF: %v (stderr=%s)", err, stderr.String())
+	}
+}
+
+func TestTDB1TestServerImmediateStdinEOFShutdown(t *testing.T) {
+	binPath := filepath.Join(t.TempDir(), "tdb1-testserver")
+	buildCmd := exec.Command("go", "build", "-trimpath", "-o", binPath, "./cmd/tdb1-testserver")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build tdb1-testserver: %v\n%s", err, out)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, binPath)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("StdinPipe: %v", err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	cmd.Stdout = io.Discard
+
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start tdb1-testserver: %v", err)
+	}
+	// Close stdin immediately after launch to exercise early shutdown /
+	// nativewire.ErrServerClosed handling cleanly.
 	if err := stdin.Close(); err != nil {
 		t.Fatalf("close stdin: %v", err)
 	}
 	if err := cmd.Wait(); err != nil {
-		t.Fatalf("tdb1-testserver exited with error after stdin EOF: %v (stderr=%s)", err, stderr.String())
+		t.Fatalf("tdb1-testserver exited non-zero on immediate stdin EOF: %v (stderr=%s)", err, stderr.String())
 	}
 }

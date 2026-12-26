@@ -89,11 +89,12 @@ When `FrameFlagCompressed` is set (only permitted on `REQUEST`/`RESPONSE` frames
 ```
 
 - `codec`: `1 = zstd`, `2 = snappy`, `3 = zlib` (`0 = none` is invalid in a compressed envelope).
+  - Codec `2` (`snappy`) uses an **unframed raw Snappy block** (`s2.EncodeSnappy` / `s2.DecodedLen`, not the Snappy framed stream format), and its internal Snappy decoded length MUST equal the outer `TDB1` `uncompressed_len`.
 - Decoders MUST validate `uncompressed_len <= max_frame_size - 40` **before** allocating or decompressing, and verify that the decompressed output length equals `uncompressed_len` with no trailing bytes.
 
-### Header Validation Order & Error Codes
+### Header Validation Order, Stages & Connection Disposition
 
-Decoders MUST validate fixed headers strictly before reading `body_len` bytes from the stream:
+Decoders MUST validate fixed headers structurally **before** reading `body_len` bytes from the stream (pre-read stage, steps 1–8):
 
 1. Fewer than 40 bytes available → `ErrMalformedFrame (1)`
 2. `magic != "TDB1"` → `ErrMalformedFrame (1)`
@@ -103,9 +104,19 @@ Decoders MUST validate fixed headers strictly before reading `body_len` bytes fr
 6. `(flags & 0x0000ffff) &^ 0x00000001 != 0` → `ErrUnsupportedFeature (3)`
 7. `uint64(header_len) + body_len` overflows `uint64` (`total < body_len`) → `ErrMalformedFrame (1)`
 8. `uint64(header_len) + body_len > max_frame_size` → `ErrResourceExhausted (16)`
-9. `version_major != 1 || version_minor != 1` → `ErrUnsupportedVersion (2)` (the Go server replies with `ERROR` code `2` and closes the connection)
 
-> **Framing Desynchronization Note:** On Go's `nativewire.Server`, errors detected while reading/decoding the fixed 40-byte header (steps 1–8) close the TCP connection immediately without emitting an `ERROR` frame, because framing boundaries are no longer trustworthy. Version mismatches (step 9) and errors inside a framed body emit an `ERROR` frame; malformed body errors (`ErrMalformedFrame`) also close the connection afterward.
+After reading the full `body_len` bytes from the stream, the Go server's `handleFrame` validates protocol version:
+
+9. `version_major != 1 || version_minor != 1` → `ErrUnsupportedVersion (2)`
+
+#### Connection Disposition by Validation Stage (Go `nativewire.Server`)
+
+| Validation Stage | Failure Condition | Wire Response | Connection Action |
+| --- | --- | --- | --- |
+| Pre-read header decode (steps 1–8) or body I/O truncation | Bad magic, invalid `header_len`, unknown `frame_type`, unknown required flag, `uint64` overflow, `> max_frame_size`, or short/incomplete body | None (framing boundaries untrusted) | Close connection immediately |
+| Post-read version check (step 9) | `version_major != 1 \|\| version_minor != 1` | `ERROR` (`ErrUnsupportedVersion = 2`) | Close connection (`errGoaway`) |
+| `REQUEST` section envelope decode | `ErrMalformedFrame (1)` in `DecodeSections` (truncated/non-minimal varint, section length exceeds body) | `ERROR` (`ErrMalformedFrame = 1`) | Close connection (`errGoaway`) |
+| Frame compression & command-payload/schema validation | Compressed `HELLO`, unnegotiated compression, corrupt compressed body, `max_sections` / `max_section_len`, unknown critical section, duplicate singleton section, invalid command payload | `ERROR` (matching wire code) | Keep connection open |
 
 ---
 
@@ -155,7 +166,7 @@ Decoders MUST check `len <= remaining_bytes` before slicing. When a field is spe
 
 ### 3.4 Booleans (`bool`)
 
-Encoded as a single byte: `0x00` = `false`, `0x01` = `true`. Any value `> 1` MUST be rejected with `ErrMalformedFrame`.
+Encoded as a single byte: `0x00` = `false`, `0x01` = `true`. Generic boolean fields MUST reject any value `> 1` with `ErrMalformedFrame (1)`. As a command-level exception, dense-filter boolean leaves (`SectionDenseSearchRequest (129)`, `value_tag = 2`) reject a boolean byte `> 1` or any operator other than `==` with `ErrInvalidCommand (6)`.
 
 ### 3.5 Byte Vectors (`byte_vector`)
 
@@ -212,9 +223,9 @@ Section := [section_id: uvarint][section_flags: uvarint][payload_len: uvarint][p
 
 ### Duplicate-Section Rules
 
-- Go's low-level tokenizer (`internal/nativewire.DecodeSections`) tokenizes raw section envelopes into a slice `[]Section` and enforces duplicate rules at the **command schema** (`internal/nativewire/schema.go`) and **response decoder** (`protocol/nativewire/codec.go:singletonSection`) layer.
-- A command schema only permits repeated `section_id`s when `SectionRule.Repeatable == true`.
-- **In `TDB1` v1.1, no registered command sets `Repeatable: true`**, and all server/client response decoders enforce singleton sections. Therefore, **duplicate `section_id`s within any v1.1 request or response frame are invalid and MUST be rejected** (`ErrInvalidCommand (6)` on Go servers; protocol error in SDK clients).
+- Go's low-level tokenizer (`internal/nativewire.DecodeSections`) tokenizes raw section envelopes into a slice `[]Section` (enforcing `max_sections` across all envelopes) and delegates duplicate checking to the **command schema** (`internal/nativewire/schema.go`) and **response decoder** (`protocol/nativewire/codec.go:singletonSection`) layer.
+- Duplicate-ID rejection applies to **recognized singleton schema sections** (a command schema permits repeated recognized `section_id`s only when `SectionRule.Repeatable == true`, and no registered v1.1 command sets `Repeatable: true`).
+- **Unknown sections:** Unknown critical sections (`flags == 1`) are rejected with `ErrUnsupportedFeature (3)`. Unknown non-critical sections (`flags == 0`) are skipped **before** schema duplicate tracking (while still counting toward `max_sections`), so repeated unknown non-critical section IDs (e.g., two `id=999, flags=0` sections) are valid and ignored on Go servers. Recognized singleton sections MUST NOT be duplicated (`ErrInvalidCommand (6)` on Go servers; protocol error in SDK clients).
 
 ### Core Section ID Registry
 
@@ -471,7 +482,7 @@ Dense search versions select disjoint service routes (`dense_vector_search_versi
 (filter_leaf_count times:
     [field: string]                     // <= 128 B
     [op: uint8]                         // 1="==", 2=">", 3=">=", 4="<", 5="<="
-    [value_tag: uint8]                  // 1=string, 2=bool (op==1 only), 3=zigzag int64, 4=float64_le (finite)
+    [value_tag: uint8]                  // 1=string, 2=bool (op==1 only; byte>1 or op!=1 => ErrInvalidCommand(6)), 3=zigzag int64, 4=float64_le (finite)
     [value: encoded per value_tag]
 )
 ```
@@ -522,12 +533,15 @@ Dense search versions select disjoint service routes (`dense_vector_search_versi
 
 ### 7.2 Live HTTP + TDB1 Test Server (`conformance/tdb1/cmd/tdb1-testserver`)
 
-Non-Go SDK test suites (TypeScript, Python, etc.) can spawn `tdb1-testserver` for live end-to-end tests against a real TreeDB document service and `TDB1` TCP listener:
+Non-Go SDK test suites (TypeScript, Python, etc.) should compile `tdb1-testserver` once into a temporary binary and spawn that binary directly for live end-to-end tests against a real TreeDB document service and `TDB1` TCP listener (avoiding `go run` wrapper process and stdin/signal forwarding issues):
 
 ```bash
 cd conformance/tdb1
-go run ./cmd/tdb1-testserver
+go build -trimpath -o /tmp/tdb1-testserver ./cmd/tdb1-testserver
+/tmp/tdb1-testserver
 ```
+
+Keep the child process's `stdin` pipe open for the duration of the test suite and close `stdin` during teardown to trigger clean shutdown (or pass `-exit-on-stdin-eof=false` and terminate with `SIGINT`/`SIGTERM`).
 
 On startup, `tdb1-testserver` opens a temporary TreeDB backend (or `-dir <path>`), binds an HTTP `documentservice.Handler` on `127.0.0.1:0` and a TCP `nativewire.Server` on `127.0.0.1:0`, prints a single flushed JSON readiness line to `stdout`:
 
@@ -535,4 +549,4 @@ On startup, `tdb1-testserver` opens a temporary TreeDB backend (or `-dir <path>`
 {"http_url":"http://127.0.0.1:54321","native_address":"127.0.0.1:54322"}
 ```
 
-and shuts down cleanly (closing listeners, DB, and removing any ephemeral temp directory) on `SIGINT`, `SIGTERM`, or `stdin` EOF (configurable via `-exit-on-stdin-eof=true|false`).
+and shuts down cleanly (draining active HTTP handlers, closing listeners and DB, and removing any ephemeral temp directory) on `SIGINT`, `SIGTERM`, or `stdin` EOF (configurable via `-exit-on-stdin-eof=true|false`).

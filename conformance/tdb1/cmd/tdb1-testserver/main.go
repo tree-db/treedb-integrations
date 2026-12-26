@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -106,8 +107,14 @@ func run(parent context.Context) (retErr error) {
 	}
 	defer func() { _ = nativeLn.Close() }()
 
+	var httpWG sync.WaitGroup
+	baseHandler := documentservice.NewHandler(docSvc)
 	httpSrv := &http.Server{
-		Handler:           documentservice.NewHandler(docSvc),
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			httpWG.Add(1)
+			defer httpWG.Done()
+			baseHandler.ServeHTTP(w, r)
+		}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	nativeSrv := nativewire.NewServer(nativewire.ServerOptions{
@@ -147,7 +154,8 @@ func run(parent context.Context) (retErr error) {
 		if serveErr := nativeSrv.Serve(ctx, nativeLn); serveErr != nil &&
 			!errors.Is(serveErr, context.Canceled) &&
 			!errors.Is(serveErr, context.DeadlineExceeded) &&
-			!errors.Is(serveErr, net.ErrClosed) {
+			!errors.Is(serveErr, net.ErrClosed) &&
+			!errors.Is(serveErr, nativewire.ErrServerClosed) {
 			errCh <- fmt.Errorf("native serve: %w", serveErr)
 			cancel()
 			return
@@ -180,6 +188,9 @@ func run(parent context.Context) (retErr error) {
 	defer shutdownCancel()
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		retErr = errors.Join(retErr, fmt.Errorf("http shutdown: %w", err))
+		if closeErr := httpSrv.Close(); closeErr != nil && !errors.Is(closeErr, http.ErrServerClosed) {
+			retErr = errors.Join(retErr, fmt.Errorf("http force close: %w", closeErr))
+		}
 	}
 	if err := nativeSrv.Close(); err != nil {
 		retErr = errors.Join(retErr, fmt.Errorf("native shutdown: %w", err))
@@ -189,5 +200,6 @@ func run(parent context.Context) (retErr error) {
 			retErr = errors.Join(retErr, serveErr)
 		}
 	}
+	httpWG.Wait()
 	return retErr
 }

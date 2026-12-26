@@ -352,6 +352,20 @@
       "hex": "8000",
       "error_kind": "malformed_frame",
       "expected_wire_error_code": 1
+    },
+    {
+      "name": "max_items_exceeded",
+      "max_items": 2,
+      "hex": "03000000",
+      "error_kind": "resource_exhausted",
+      "expected_wire_error_code": 16
+    },
+    {
+      "name": "max_bytes_exceeded",
+      "max_bytes": 4,
+      "hex": "0203026162636465",
+      "error_kind": "resource_exhausted",
+      "expected_wire_error_code": 16
     }
   ],
   "sections_valid": [
@@ -380,6 +394,33 @@
           "id": 999,
           "flags": 0,
           "payload_hex": "deadbeef",
+          "unknown": true
+        }
+      ]
+    },
+    {
+      "name": "repeated_unknown_non_critical_sections_skipped",
+      "max_sections": 64,
+      "max_section_len": 16777216,
+      "known_section_ids": [100],
+      "hex": "64000501646f6373e7070004deadbeefe7070002cafe",
+      "sections": [
+        {
+          "id": 100,
+          "flags": 0,
+          "payload_hex": "01646f6373",
+          "unknown": false
+        },
+        {
+          "id": 999,
+          "flags": 0,
+          "payload_hex": "deadbeef",
+          "unknown": true
+        },
+        {
+          "id": 999,
+          "flags": 0,
+          "payload_hex": "cafe",
           "unknown": true
         }
       ]

@@ -1826,7 +1826,13 @@ function decodeDenseSearchResponse(
     const exactFbDec = decodeUvarint(meta, candDec.offset);
     const scanFbDec = decodeUvarint(meta, exactFbDec.offset);
     const countDec = decodeUvarint(meta, scanFbDec.offset);
-    if (exactFbDec.value !== 0n || scanFbDec.value !== 0n || countDec.value > BigInt(topK)) {
+    if (
+      exactFbDec.value !== 0n ||
+      scanFbDec.value !== 0n ||
+      countDec.value > BigInt(topK) ||
+      candDec.value < countDec.value ||
+      (version === 3 && candDec.value !== countDec.value)
+    ) {
       throw new TreeDBProtocolError("native dense search response bounds or fallback mismatch");
     }
     candidates = Number(candDec.value);
@@ -1880,6 +1886,38 @@ function decodeDenseSearchResponse(
     }
     doc.score = scores[i];
     documents[i] = doc;
+  }
+
+  if ((version === 2 || version === 3) && work !== null) {
+    if (
+      !work.completed ||
+      !work.graph.completed ||
+      !work.output.completed ||
+      work.output.requested !== count ||
+      work.output.fetched !== count ||
+      work.output.missing !== 0 ||
+      work.output.output_bytes !== totalDocBytes
+    ) {
+      throw new TreeDBProtocolError("native dense work proof does not match documents");
+    }
+    if (version === 3 && scorePlane !== null) {
+      if (
+        !scorePlane.available ||
+        !scorePlane.completed ||
+        !scorePlane.snapshot.available ||
+        scorePlane.requested_mode !== "quantized_rerank" ||
+        scorePlane.effective_mode !== "quantized_rerank" ||
+        scorePlane.quantized_index_name !== (quantizedIndexName ?? "") ||
+        scorePlane.requested_top_k !== topK ||
+        scorePlane.requested_ef_search !== efSearch ||
+        scorePlane.requested_rerank_candidates !== rerankCandidates ||
+        scorePlane.snapshot.schema_generation > BigInt(indexInfo.generation)
+      ) {
+        throw new TreeDBProtocolError(
+          "native dense v3 score-plane proof does not match the request",
+        );
+      }
+    }
   }
 
   if (version === 4 && routeIdentity !== null) {

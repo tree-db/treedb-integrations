@@ -11,6 +11,7 @@ import {
   FrameType,
   IndexNotFoundError,
   InvalidFilterError,
+  InvalidRequestError,
   NativeConnection,
   RecoveryRequiredError,
   SECTION_FLAG_CRITICAL,
@@ -1076,5 +1077,238 @@ describe("NativeConnection TCP framing, split-packet reassembly, and timeout rec
       encodeString("second"),
     ]);
     assert.throws(() => decodeStringMap(dupProtoBytes), TreeDBProtocolError);
+  });
+
+  it("rejects non-finite embeddings (NaN, Infinity, -Infinity) before HTTP write serialization", async () => {
+    let requestCount = 0;
+    const httpMock = await startMockHttpServer((_req, _body, res) => {
+      requestCount += 1;
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true }));
+    });
+    const client = new TreeDBClient({ baseUrl: httpMock.url, timeoutMs: 2000 });
+    try {
+      for (const badVal of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        await assert.rejects(
+          () =>
+            client.upsertDocuments("idx", [
+              { id: "doc-1", content: "bad", embedding: [badVal, 1, 0, 0] },
+            ]),
+          InvalidRequestError,
+        );
+        await assert.rejects(
+          () =>
+            client.replaceSourceById(
+              "idx",
+              ["old-1"],
+              [{ id: "doc-1", content: "bad", embedding: [1, badVal, 0, 0] }],
+              { expectedGeneration: 1 },
+            ),
+          InvalidRequestError,
+        );
+      }
+      assert.equal(requestCount, 0, "non-finite embeddings must fail before sending HTTP requests");
+    } finally {
+      client.close();
+      await httpMock.close();
+    }
+  });
+
+  it("rejects incomplete or mismatched work proofs on native dense v2 and v3 responses", async () => {
+    const docJsonBytes = encodeUtf8(JSON.stringify({ id: "doc-1", content: "ok" }));
+    const scoreBuf = new Uint8Array(8);
+    new DataView(scoreBuf.buffer).setFloat64(0, 0.99, true);
+
+    const buildWork = (opts: {
+      completed: boolean;
+      outputCompleted: boolean;
+      fetched: bigint;
+      outputBytes: bigint;
+    }) => {
+      const vals: bigint[] = new Array(38).fill(0n);
+      vals[0] = 1n; // version
+      let flags = 0;
+      if (opts.completed) flags |= 1 << 0;
+      flags |= (1 << 1) | (1 << 2) | (1 << 5) | (1 << 6); // graph available/completed, snapshot available, output attempted
+      if (opts.outputCompleted) flags |= 1 << 7;
+      vals[1] = BigInt(flags);
+      vals[2] = 3n; // typed_hnsw
+      vals[31] = 1n; // requested
+      vals[32] = opts.fetched;
+      vals[33] = 0n; // missing
+      vals[34] = opts.outputBytes;
+      return concatBytes(vals.map((v) => encodeUvarint(v)));
+    };
+
+    const buildScorePlaneV1 = () => {
+      const spVals: bigint[] = new Array(27).fill(0n);
+      spVals[0] = 1n; // wire_version=1
+      spVals[1] = 7n; // available|completed|snapshot_available
+      spVals[2] = 2n; // requested_mode=quantized_rerank
+      spVals[3] = 2n; // effective_mode=quantized_rerank
+      spVals[4] = 3n; // route=quantized_rerank
+      spVals[5] = 1n; // quantized_version
+      spVals[7] = 1n; // requested_top_k
+      spVals[8] = 16n; // requested_ef_search
+      spVals[9] = 16n; // requested_rerank_candidates
+      spVals[24] = 1n; // schema_generation
+      return concatBytes([
+        ...spVals.map((v) => encodeUvarint(v)),
+        encodeString(""),
+        encodeString("q_idx"),
+        encodeString("scalar_u8"),
+        encodeUvarint(1n),
+        encodeUvarint(1n),
+        encodeUvarint(1n),
+        encodeUvarint(1n),
+        encodeUvarint(1n),
+        encodeUvarint(1n),
+        encodeUvarint(1n),
+        encodeUvarint(1n),
+      ]);
+    };
+
+    const cases: Array<{ version: 2 | 3; work: Uint8Array; label: string }> = [
+      {
+        version: 2,
+        work: buildWork({
+          completed: false,
+          outputCompleted: true,
+          fetched: 1n,
+          outputBytes: BigInt(docJsonBytes.byteLength),
+        }),
+        label: "v2 work.completed=false",
+      },
+      {
+        version: 2,
+        work: buildWork({
+          completed: true,
+          outputCompleted: true,
+          fetched: 0n,
+          outputBytes: BigInt(docJsonBytes.byteLength),
+        }),
+        label: "v2 fetched mismatch",
+      },
+      {
+        version: 2,
+        work: buildWork({
+          completed: true,
+          outputCompleted: true,
+          fetched: 1n,
+          outputBytes: BigInt(docJsonBytes.byteLength + 1),
+        }),
+        label: "v2 output_bytes mismatch",
+      },
+      {
+        version: 3,
+        work: buildWork({
+          completed: false,
+          outputCompleted: true,
+          fetched: 1n,
+          outputBytes: BigInt(docJsonBytes.byteLength),
+        }),
+        label: "v3 work.completed=false",
+      },
+      {
+        version: 3,
+        work: buildWork({
+          completed: true,
+          outputCompleted: false,
+          fetched: 1n,
+          outputBytes: BigInt(docJsonBytes.byteLength),
+        }),
+        label: "v3 output.completed=false",
+      },
+    ];
+
+    let reqIdx = 0;
+    const tcpServer = net.createServer((socket) => {
+      let buf = Buffer.alloc(0);
+      socket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.byteLength >= 40) {
+          const hdr = decodeHeader(buf.subarray(0, 40));
+          const frameLen = 40 + Number(hdr.bodyLen);
+          if (buf.byteLength < frameLen) break;
+          buf = buf.subarray(frameLen);
+
+          if (hdr.frameType === FrameType.HELLO) {
+            const caps = encodeStringMap({
+              protocol: "treedb-native-wire",
+              max_frame_size: String(16 * 1024 * 1024),
+              dense_vector_search_versions: "2,3,4",
+            });
+            socket.write(
+              encodeFrame(FrameType.HELLO_OK, encodeSection(SectionID.CapabilitySet, caps), {
+                requestId: hdr.requestId,
+              }),
+            );
+          } else if (hdr.frameType === FrameType.REQUEST) {
+            const current = cases[reqIdx++];
+            const meta = concatBytes([
+              new Uint8Array([current.version]),
+              encodeUvarint(1n), // candidates
+              encodeUvarint(0n), // exact_fb
+              encodeUvarint(0n), // scan_fb
+              encodeUvarint(1n), // count
+              scoreBuf,
+            ]);
+            const secs: Uint8Array[] = [
+              encodeSection(SectionID.DocumentIDs, encodeByteVector([encodeUtf8("doc-1")])),
+              encodeSection(SectionID.Documents, encodeByteVector([docJsonBytes])),
+              encodeSection(SectionID.DenseSearchResponse, meta),
+              encodeSection(SectionID.DenseSearchWork, current.work, SECTION_FLAG_CRITICAL),
+            ];
+            if (current.version === 3) {
+              secs.push(
+                encodeSection(
+                  SectionID.DenseSearchScorePlaneProof,
+                  buildScorePlaneV1(),
+                  SECTION_FLAG_CRITICAL,
+                ),
+              );
+            }
+            socket.write(
+              encodeFrame(FrameType.RESPONSE, concatBytes(secs), { requestId: hdr.requestId }),
+            );
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => tcpServer.listen(0, "127.0.0.1", resolve));
+    const addr = tcpServer.address() as net.AddressInfo;
+    const typedIndexInfo = sampleIndexInfo("typed_idx", {
+      typed_input: true,
+      vector_ef_search: 16,
+    });
+
+    const conn = new NativeConnection(`127.0.0.1:${addr.port}`, { timeoutMs: 2000 });
+    try {
+      for (const c of cases) {
+        await assert.rejects(
+          () =>
+            conn.denseVectorSearch(
+              "typed_idx",
+              [1, 0, 0, 0],
+              1,
+              typedIndexInfo,
+              c.version === 3
+                ? {
+                    efSearch: 16,
+                    queryMode: "quantized_rerank",
+                    quantizedIndexName: "q_idx",
+                    quantizedRerankCandidates: 16,
+                  }
+                : { efSearch: 16 },
+            ),
+          TreeDBProtocolError,
+          `expected ${c.label} to be rejected`,
+        );
+      }
+    } finally {
+      conn.close();
+      await new Promise<void>((resolve) => tcpServer.close(() => resolve()));
+    }
   });
 });

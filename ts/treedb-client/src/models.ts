@@ -2,7 +2,7 @@
  * TypeScript models and parsers for the TreeDB document service HTTP & TDB1 contract.
  */
 
-import { TreeDBProtocolError } from "./errors.js";
+import { InvalidRequestError, TreeDBProtocolError } from "./errors.js";
 
 export interface Document {
   id: string;
@@ -413,7 +413,21 @@ export function serializeDocumentForWrite(doc: Document): Record<string, unknown
     out.content = doc.content;
   }
   if (doc.embedding !== undefined && doc.embedding !== null) {
-    out.embedding = doc.embedding.map((v) => Number(v));
+    if (!Array.isArray(doc.embedding)) {
+      throw new InvalidRequestError("invalid_request", "document.embedding must be an array of finite numbers");
+    }
+    const embedding = new Array<number>(doc.embedding.length);
+    for (let i = 0; i < doc.embedding.length; i++) {
+      const v = doc.embedding[i];
+      if (typeof v !== "number" || !Number.isFinite(v)) {
+        throw new InvalidRequestError(
+          "invalid_request",
+          `document.embedding[${i}] must be a finite number`,
+        );
+      }
+      embedding[i] = v;
+    }
+    out.embedding = embedding;
   }
   if (doc.embedding_f32_le_b64 !== undefined && doc.embedding_f32_le_b64 !== null) {
     out.embedding_f32_le_b64 = doc.embedding_f32_le_b64;

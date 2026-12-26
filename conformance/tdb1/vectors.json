@@ -1,0 +1,530 @@
+{
+  "schema_version": 1,
+  "description": "Cross-language golden conformance vectors for TreeDB TDB1 v1.1 binary wire protocol (see docs/TDB1_WIRE_PROTOCOL.md).",
+  "protocol": {
+    "magic": "TDB1",
+    "version_major": 1,
+    "version_minor": 1,
+    "header_len": 40,
+    "uint64_encoding": "decimal_string",
+    "binary_encoding": "lowercase_hex"
+  },
+  "uvarint_valid": [
+    {
+      "name": "zero",
+      "value": "0",
+      "hex": "00"
+    },
+    {
+      "name": "max_1byte_127",
+      "value": "127",
+      "hex": "7f"
+    },
+    {
+      "name": "min_2byte_128",
+      "value": "128",
+      "hex": "8001"
+    },
+    {
+      "name": "u32_boundary_2p32",
+      "value": "4294967296",
+      "hex": "8080808010"
+    },
+    {
+      "name": "above_js_max_safe_int_2p53_plus_7",
+      "value": "9007199254740999",
+      "hex": "8780808080808010"
+    },
+    {
+      "name": "max_u64",
+      "value": "18446744073709551615",
+      "hex": "ffffffffffffffffff01"
+    }
+  ],
+  "uvarint_invalid": [
+    {
+      "name": "empty",
+      "hex": "",
+      "error_kind": "truncated",
+      "expected_wire_error_code": 1
+    },
+    {
+      "name": "truncated_continuation",
+      "hex": "80",
+      "error_kind": "truncated",
+      "expected_wire_error_code": 1
+    },
+    {
+      "name": "non_minimal_zero_2bytes",
+      "hex": "8000",
+      "error_kind": "non_minimal",
+      "expected_wire_error_code": 1
+    },
+    {
+      "name": "non_minimal_value_trailing_zero",
+      "hex": "818000",
+      "error_kind": "non_minimal",
+      "expected_wire_error_code": 1
+    },
+    {
+      "name": "overflow_64bit_10th_byte_02",
+      "hex": "80808080808080808002",
+      "error_kind": "overflow",
+      "expected_wire_error_code": 1
+    },
+    {
+      "name": "overflow_11_bytes",
+      "hex": "8080808080808080808001",
+      "error_kind": "overflow",
+      "expected_wire_error_code": 1
+    }
+  ],
+  "headers_valid": [
+    {
+      "name": "hello_empty",
+      "max_frame_size": 16777216,
+      "header": {
+        "version_major": 1,
+        "version_minor": 1,
+        "frame_type": 1,
+        "flags": 0,
+        "stream_id": "0",
+        "request_id": "1",
+        "body_len": "0"
+      },
+      "hex": "54444231280001000100010000000000000000000000000001000000000000000000000000000000"
+    },
+    {
+      "name": "hello_ok",
+      "max_frame_size": 16777216,
+      "header": {
+        "version_major": 1,
+        "version_minor": 1,
+        "frame_type": 2,
+        "flags": 0,
+        "stream_id": "0",
+        "request_id": "1",
+        "body_len": "64"
+      },
+      "hex": "54444231280001000100020000000000000000000000000001000000000000004000000000000000"
+    },
+    {
+      "name": "request",
+      "max_frame_size": 16777216,
+      "header": {
+        "version_major": 1,
+        "version_minor": 1,
+        "frame_type": 3,
+        "flags": 0,
+        "stream_id": "0",
+        "request_id": "2",
+        "body_len": "30"
+      },
+      "hex": "54444231280001000100030000000000000000000000000002000000000000001e00000000000000"
+    },
+    {
+      "name": "response",
+      "max_frame_size": 16777216,
+      "header": {
+        "version_major": 1,
+        "version_minor": 1,
+        "frame_type": 4,
+        "flags": 0,
+        "stream_id": "0",
+        "request_id": "2",
+        "body_len": "42"
+      },
+      "hex": "54444231280001000100040000000000000000000000000002000000000000002a00000000000000"
+    },
+    {
+      "name": "error",
+      "max_frame_size": 16777216,
+      "header": {
+        "version_major": 1,
+        "version_minor": 1,
+        "frame_type": 6,
+        "flags": 0,
+        "stream_id": "0",
+        "request_id": "3",
+        "body_len": "35"
+      },
+      "hex": "54444231280001000100060000000000000000000000000003000000000000002300000000000000"
+    },
+    {
+      "name": "ping",
+      "max_frame_size": 16777216,
+      "header": {
+        "version_major": 1,
+        "version_minor": 1,
+        "frame_type": 8,
+        "flags": 0,
+        "stream_id": "0",
+        "request_id": "4",
+        "body_len": "0"
+      },
+      "hex": "54444231280001000100080000000000000000000000000004000000000000000000000000000000"
+    },
+    {
+      "name": "pong",
+      "max_frame_size": 16777216,
+      "header": {
+        "version_major": 1,
+        "version_minor": 1,
+        "frame_type": 9,
+        "flags": 0,
+        "stream_id": "0",
+        "request_id": "4",
+        "body_len": "0"
+      },
+      "hex": "54444231280001000100090000000000000000000000000004000000000000000000000000000000"
+    },
+    {
+      "name": "large_u64_stream_and_request_id_above_2p53",
+      "max_frame_size": 16777216,
+      "header": {
+        "version_major": 1,
+        "version_minor": 1,
+        "frame_type": 8,
+        "flags": 0,
+        "stream_id": "9007199254741001",
+        "request_id": "9007199254740999",
+        "body_len": "0"
+      },
+      "hex": "54444231280001000100080000000000090000000000200007000000000020000000000000000000"
+    },
+    {
+      "name": "exact_16mib_frame_limit",
+      "max_frame_size": 16777216,
+      "header": {
+        "version_major": 1,
+        "version_minor": 1,
+        "frame_type": 3,
+        "flags": 0,
+        "stream_id": "0",
+        "request_id": "5",
+        "body_len": "16777176"
+      },
+      "hex": "5444423128000100010003000000000000000000000000000500000000000000d8ffff0000000000"
+    },
+    {
+      "name": "request_with_compressed_flag",
+      "max_frame_size": 16777216,
+      "header": {
+        "version_major": 1,
+        "version_minor": 1,
+        "frame_type": 3,
+        "flags": 1,
+        "stream_id": "0",
+        "request_id": "6",
+        "body_len": "128"
+      },
+      "hex": "54444231280001000100030001000000000000000000000006000000000000008000000000000000"
+    }
+  ],
+  "headers_invalid": [
+    {
+      "name": "short_header_39_bytes",
+      "max_frame_size": 16777216,
+      "hex": "544442312800010001000800000000000000000000000000010000000000000000000000000000",
+      "error_kind": "malformed_frame",
+      "expected_wire_error_code": 1
+    },
+    {
+      "name": "wrong_magic_tdb2",
+      "max_frame_size": 16777216,
+      "hex": "54444232280001000100080000000000000000000000000001000000000000000000000000000000",
+      "error_kind": "malformed_frame",
+      "expected_wire_error_code": 1
+    },
+    {
+      "name": "header_len_lt_40",
+      "max_frame_size": 16777216,
+      "hex": "54444231270001000100080000000000000000000000000001000000000000000000000000000000",
+      "error_kind": "malformed_frame",
+      "expected_wire_error_code": 1
+    },
+    {
+      "name": "header_len_gt_40",
+      "max_frame_size": 16777216,
+      "hex": "544442312c0001000100080000000000000000000000000001000000000000000000000000000000",
+      "error_kind": "resource_exhausted",
+      "expected_wire_error_code": 16
+    },
+    {
+      "name": "unknown_frame_type_0",
+      "max_frame_size": 16777216,
+      "hex": "54444231280001000100000000000000000000000000000001000000000000000000000000000000",
+      "error_kind": "invalid_command",
+      "expected_wire_error_code": 6
+    },
+    {
+      "name": "unknown_frame_type_99",
+      "max_frame_size": 16777216,
+      "hex": "54444231280001000100630000000000000000000000000001000000000000000000000000000000",
+      "error_kind": "invalid_command",
+      "expected_wire_error_code": 6
+    },
+    {
+      "name": "unknown_required_flag_0x00000002",
+      "max_frame_size": 16777216,
+      "hex": "54444231280001000100080002000000000000000000000001000000000000000000000000000000",
+      "error_kind": "unsupported_feature",
+      "expected_wire_error_code": 3
+    },
+    {
+      "name": "max_frame_size_exceeded_16mib",
+      "max_frame_size": 16777216,
+      "hex": "5444423128000100010003000000000000000000000000000100000000000000d9ffff0000000000",
+      "error_kind": "resource_exhausted",
+      "expected_wire_error_code": 16
+    },
+    {
+      "name": "frame_len_uint64_overflow",
+      "max_frame_size": 16777216,
+      "hex": "5444423128000100010003000000000000000000000000000100000000000000f0ffffffffffffff",
+      "error_kind": "malformed_frame",
+      "expected_wire_error_code": 1
+    },
+    {
+      "name": "unsupported_version_major_2",
+      "max_frame_size": 16777216,
+      "hex": "54444231280002000100080000000000000000000000000001000000000000000000000000000000",
+      "error_kind": "unsupported_version",
+      "expected_wire_error_code": 2
+    },
+    {
+      "name": "unsupported_version_minor_2",
+      "max_frame_size": 16777216,
+      "hex": "54444231280001000200080000000000000000000000000001000000000000000000000000000000",
+      "error_kind": "unsupported_version",
+      "expected_wire_error_code": 2
+    }
+  ],
+  "byte_vectors_valid": [
+    {
+      "name": "empty",
+      "items_hex": [],
+      "hex": "00"
+    },
+    {
+      "name": "single_empty_item",
+      "items_hex": [""],
+      "hex": "0100"
+    },
+    {
+      "name": "two_doc_ids",
+      "items_hex": ["646f632d31", "646f632d32"],
+      "hex": "020505646f632d31646f632d32"
+    },
+    {
+      "name": "mixed_with_empty_and_json",
+      "items_hex": ["646f632d31", "", "7b226f6b223a747275657d"],
+      "hex": "0305000b646f632d317b226f6b223a747275657d"
+    }
+  ],
+  "byte_vectors_invalid": [
+    {
+      "name": "empty_buffer",
+      "hex": "",
+      "error_kind": "malformed_frame",
+      "expected_wire_error_code": 1
+    },
+    {
+      "name": "count_exceeds_remaining",
+      "hex": "0501",
+      "error_kind": "malformed_frame",
+      "expected_wire_error_code": 1
+    },
+    {
+      "name": "payload_truncated",
+      "hex": "01046162",
+      "error_kind": "malformed_frame",
+      "expected_wire_error_code": 1
+    },
+    {
+      "name": "payload_trailing_bytes",
+      "hex": "0102616263",
+      "error_kind": "malformed_frame",
+      "expected_wire_error_code": 1
+    },
+    {
+      "name": "non_minimal_count",
+      "hex": "8000",
+      "error_kind": "malformed_frame",
+      "expected_wire_error_code": 1
+    }
+  ],
+  "sections_valid": [
+    {
+      "name": "empty_body",
+      "max_sections": 64,
+      "max_section_len": 16777216,
+      "known_section_ids": [1, 100],
+      "hex": "",
+      "sections": []
+    },
+    {
+      "name": "known_plus_unknown_non_critical_skipped",
+      "max_sections": 64,
+      "max_section_len": 16777216,
+      "known_section_ids": [100],
+      "hex": "64000501646f6373e7070004deadbeef",
+      "sections": [
+        {
+          "id": 100,
+          "flags": 0,
+          "payload_hex": "01646f6373",
+          "unknown": false
+        },
+        {
+          "id": 999,
+          "flags": 0,
+          "payload_hex": "deadbeef",
+          "unknown": true
+        }
+      ]
+    },
+    {
+      "name": "known_critical_section_138",
+      "max_sections": 64,
+      "max_section_len": 16777216,
+      "known_section_ids": [138],
+      "hex": "8a01010101",
+      "sections": [
+        {
+          "id": 138,
+          "flags": 1,
+          "payload_hex": "01",
+          "unknown": false
+        }
+      ]
+    }
+  ],
+  "sections_invalid": [
+    {
+      "name": "unknown_section_flag_bit_1",
+      "max_sections": 64,
+      "max_section_len": 16777216,
+      "known_section_ids": [100],
+      "hex": "64020501646f6373",
+      "error_kind": "unsupported_feature",
+      "expected_wire_error_code": 3
+    },
+    {
+      "name": "unknown_critical_section",
+      "max_sections": 64,
+      "max_section_len": 16777216,
+      "known_section_ids": [100],
+      "hex": "e7070104deadbeef",
+      "error_kind": "unsupported_feature",
+      "expected_wire_error_code": 3
+    },
+    {
+      "name": "duplicate_singleton_section_id",
+      "max_sections": 64,
+      "max_section_len": 16777216,
+      "known_section_ids": [100],
+      "hex": "64000501646f637364000501646f6373",
+      "error_kind": "duplicate_section",
+      "expected_wire_error_code": 6
+    },
+    {
+      "name": "max_sections_exceeded",
+      "max_sections": 2,
+      "max_section_len": 16777216,
+      "known_section_ids": [100, 102, 103],
+      "hex": "64000501646f63736600010067000100",
+      "error_kind": "resource_exhausted",
+      "expected_wire_error_code": 16
+    },
+    {
+      "name": "payload_len_exceeds_remaining_body",
+      "max_sections": 64,
+      "max_section_len": 16777216,
+      "known_section_ids": [100],
+      "hex": "64000a0161",
+      "error_kind": "malformed_frame",
+      "expected_wire_error_code": 1
+    },
+    {
+      "name": "truncated_section_header",
+      "max_sections": 64,
+      "max_section_len": 16777216,
+      "known_section_ids": [100],
+      "hex": "6400",
+      "error_kind": "malformed_frame",
+      "expected_wire_error_code": 1
+    }
+  ],
+  "collection_refs": [
+    {
+      "name": "by_name_docs",
+      "kind": "name",
+      "collection_name": "docs",
+      "payload_hex": "01646f6373"
+    },
+    {
+      "name": "by_handle_42",
+      "kind": "handle",
+      "handle": "42",
+      "payload_hex": "022a"
+    }
+  ],
+  "wire_frames": {
+    "hello_request": {
+      "description": "Empty HELLO frame emitted by nativewire.Client.Hello (request_id=1).",
+      "frame_type": 1,
+      "stream_id": "0",
+      "request_id": "1",
+      "hex": "54444231280001000100010000000000000000000000000001000000000000000000000000000000"
+    },
+    "ping_request": {
+      "description": "PING frame emitted by nativewire.Client.Ping after Hello (request_id=2).",
+      "frame_type": 8,
+      "stream_id": "0",
+      "request_id": "2",
+      "hex": "54444231280001000100080000000000000000000000000002000000000000000000000000000000"
+    },
+    "pong_response": {
+      "description": "PONG response emitted by nativewire.Server for ping_request (request_id=2).",
+      "frame_type": 9,
+      "stream_id": "0",
+      "request_id": "2",
+      "hex": "54444231280001000100090000000000000000000000000002000000000000000000000000000000"
+    },
+    "get_many_v1_request": {
+      "description": "CommandGetMany v1 request emitted by nativewire.Client.GetMany for collection 'docs' and IDs ['doc-1', 'doc-2'] (request_id=3).",
+      "frame_type": 3,
+      "stream_id": "0",
+      "request_id": "3",
+      "command_id": 50,
+      "command_version": 1,
+      "collection": "docs",
+      "ids": ["doc-1", "doc-2"],
+      "hex": "54444231280001000100030000000000000000000000000003000000000000001e0000000000000001000332010064000501646f637366000d020505646f632d31646f632d32"
+    },
+    "get_many_v2_request": {
+      "description": "CommandGetMany v2 typed generation-checked fetch for index 'idx', generation=1, deadline=4102444800000000000, IDs=['doc-1'] (request_id=4).",
+      "frame_type": 3,
+      "stream_id": "0",
+      "request_id": "4",
+      "command_id": 50,
+      "command_version": 2,
+      "collection": "idx",
+      "expected_generation": "1",
+      "deadline_unix_nanos": "4102444800000000000",
+      "ids": ["doc-1"],
+      "hex": "54444231280001000100030000000000000000000000000004000000000000002800000000000000010003320200640004016964786600070105646f632d318501000101040009808098b5f5f9b3f738"
+    },
+    "error_frame_hello_required": {
+      "description": "ERROR frame returned by nativewire.Server when REQUEST (request_id=1) is sent before HELLO.",
+      "frame_type": 6,
+      "stream_id": "0",
+      "request_id": "1",
+      "error_code": 6,
+      "retryable": false,
+      "message": "hello required before request",
+      "hex": "5444423128000100010006000000000000000000000000000100000000000000230000000000000002002006001d68656c6c6f207265717569726564206265666f72652072657175657374"
+    }
+  }
+}

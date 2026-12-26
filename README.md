@@ -10,6 +10,7 @@ Ecosystem connectors and non-Go embedded bindings for [TreeDB](https://github.co
 - **`postgres-fdw/`** — PostgreSQL 17 Foreign Data Wrapper (C extension + Go bridge)
 - **`python/treedb_client/`** — Sync HTTP / `native-wire-tcp` Python client for the TreeDB document service
 - **`python/treedb_haystack/`** — Haystack integration package over `treedb-client`
+- **`docs/TDB1_WIRE_PROTOCOL.md`** & **`conformance/tdb1/`** — Frozen `TDB1` v1.1 binary wire protocol specification, Go-verified cross-language golden conformance vectors (`vectors.json`), and live HTTP + `TDB1` TCP test server (`cmd/tdb1-testserver`)
 
 ## Embedded vs. Networked Access
 

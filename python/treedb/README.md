@@ -44,7 +44,7 @@ Measured on a 10-core Intel Core Ultra 5 225F Linux NVMe workstation (30.4 GiB R
 | Mixed OLTP (`1k` lookups / `1k` durable inserts) | **0.021s** / **0.188s** | 0.260s / 0.900s | unsupported |
 | 1M-row projected Arrow extract | 0.223s (`execute_arrow`) | 0.073s | **0.026s** |
 
-On 1M rows (`cb-1m`), TreeDB also loaded Parquet in **1.57s** (vs. DuckDB `2.97s` and SQLite `12.86s`) into **74.5 MiB** compacted (`78.5 MiB` total vs. DuckDB `138.3 MiB` and SQLite `615.6 MiB`) and ran all 43 queries in **0.158s** (`0.151s` under a 4 GiB cap without `GOMEMLIMIT`).
+On 1M rows (`cb-1m`), TreeDB also loaded Parquet in **1.57s** (vs. DuckDB `2.97s` and SQLite `12.86s`) into **74.5 MiB** compacted (`78.5 MiB` total vs. DuckDB `138.3 MiB` and SQLite `615.6 MiB`) and ran all 43 queries in **0.158s** (`0.144s` under a 4 GiB cap without `GOMEMLIMIT`).
 
 Trade-offs to note: zero-ETL engines (Polars and DuckDB `parquet_view`) avoid ingest time altogether when querying Parquet files directly, and DuckDB (`0.019s`/`0.073s`) and Polars (`0.018s`/`0.026s`) remain faster on bulk unaggregated 1M-row Arrow exports (`0.084s`/`0.223s` on TreeDB). Under a 4 GiB Linux cgroup cap at 10M rows, Go's garbage collector requires `GOMEMLIMIT=2800MiB` to avoid exceeding the cgroup limit. Full methodology, reproduction scripts, and raw JSON artifacts live in [`tree-db/treedb-bench/benchmarks/python_embedded`](https://github.com/tree-db/treedb-bench/tree/main/benchmarks/python_embedded) and the interactive scorecard at [treedb.dev/benchmarks#python-embedded](https://treedb.dev/benchmarks#python-embedded).
 

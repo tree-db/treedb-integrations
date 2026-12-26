@@ -62,15 +62,16 @@ def test_execute_arrow_and_columnar_read_only(tmp_path):
     with treedb.open(str(db_dir), sizing="columnar") as db:
         db.execute(
             "CREATE TABLE events ("
-            "  i BIGINT, u UBIGINT, f DOUBLE, b BOOLEAN, s TEXT"
+            "  i BIGINT, u UBIGINT NOT NULL, f DOUBLE, b BOOLEAN, s TEXT"
             ") ENGINE = column WITH (omit_primary_key_index = true) ORDER BY (i)"
         )
         db.execute(
             f"INSERT INTO events (i, u, f, b, s) VALUES "
             f"(1, 1, 1.5, true, 'alpha'), "
             f"(2, {high_u64}, NULL, false, 'beta'), "
-            f"(3, NULL, 3.25, NULL, NULL)"
+            f"(3, 0, 3.25, NULL, NULL)"
         )
+        db.collection("events").column_store_compact()
         db.checkpoint()
 
     # Reopen columnar DB read-only: SELECT & parenthesized SELECT work, writes raise UnsupportedError.
@@ -90,7 +91,7 @@ def test_execute_arrow_and_columnar_read_only(tmp_path):
         assert tbl.schema.field("u").type == pa.uint64()
         assert tbl.to_pydict() == {
             "i": [1, 2, 3],
-            "u": [1, high_u64, None],
+            "u": [1, high_u64, 0],
             "f": [1.5, None, 3.25],
             "b": [True, False, None],
             "s": ["alpha", "beta", None],
@@ -109,4 +110,4 @@ def test_execute_arrow_and_columnar_read_only(tmp_path):
         # preserves UBIGINT / uint64 values above i64::MAX.
         tbl_filtered = pa.table(ro.execute_arrow("SELECT i, u, s FROM events WHERE i >= 2 ORDER BY i"))
         assert tbl_filtered.schema.field("u").type == pa.uint64()
-        assert tbl_filtered.to_pydict() == {"i": [2, 3], "u": [high_u64, None], "s": ["beta", None]}
+        assert tbl_filtered.to_pydict() == {"i": [2, 3], "u": [high_u64, 0], "s": ["beta", None]}

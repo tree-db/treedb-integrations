@@ -1,0 +1,34 @@
+{
+  "name": "@treedb/client",
+  "version": "0.1.0",
+  "description": "Zero-runtime-dependency TypeScript/Node.js SDK for the TreeDB document service over HTTP and native TDB1 v1.1 TCP.",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc --noEmit --target ES2022 --module NodeNext --moduleResolution NodeNext --lib ES2022 --strict --skipLibCheck --isolatedModules test/conformance.test.ts test/client.test.ts test/live_integration.test.ts",
+    "build": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true });\" && tsc -p tsconfig.json",
+    "test:compile": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('.test-dist', { recursive: true, force: true });\" && tsc --outDir .test-dist --rootDir . --target ES2022 --module NodeNext --moduleResolution NodeNext --lib ES2022 --strict --skipLibCheck --isolatedModules test/conformance.test.ts test/client.test.ts test/live_integration.test.ts",
+    "test:unit": "npm run test:compile && node --test .test-dist/test/conformance.test.js .test-dist/test/client.test.js",
+    "test": "npm run test:compile && node --test .test-dist/test/conformance.test.js .test-dist/test/client.test.js .test-dist/test/live_integration.test.js"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.2"
+  },
+  "license": "Apache-2.0"
+}

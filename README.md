@@ -4,7 +4,7 @@ Ecosystem connectors and non-Go embedded bindings for [TreeDB](https://github.co
 
 - **`cabi/`** — Go 1.26 `-buildmode=c-shared` C ABI (`TDB_CABI_V1`, see [`cabi/ABI.md`](cabi/ABI.md))
 - **`rust/`** — Safe idiomatic embedded Rust crate (`treedb-embedded`) over `treedb-sys`
-- **`python/treedb/`** — DuckDB-style embedded Python bindings (`treedb-embedded`, `import treedb`) via `PyO3` + `maturin` ([ClickBench & mixed OLTP benchmarks](https://treedb.dev/benchmarks#python-embedded))
+- **`python/treedb/`** — DuckDB-style embedded Python bindings (`treedb-embedded`, `import treedb`) via `PyO3` + `maturin` ([JSONBench, ClickBench & mixed OLTP benchmarks](https://treedb.dev/benchmarks#python-embedded))
 - **`geth-ethdb/`** — `go-ethereum/ethdb` KeyValueStore adapter
 - **`luxo-fieldnotes/`** — Single-binary [Luxo](https://github.com/light-speak/luxo) + embedded TreeDB + in-process `pgwire` reference app
 - **`postgres-fdw/`** — PostgreSQL 17 Foreign Data Wrapper (C extension + Go bridge)

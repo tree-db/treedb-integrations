@@ -672,3 +672,48 @@ func TestCABI_SQLQueryArrowStream(t *testing.T) {
 		t.Fatalf("buffer leak: allocs=%d releases=%d", stats.bufferAllocs, stats.bufferReleases)
 	}
 }
+
+func TestIsReadOnlySQLAndArrowFormatForSQLType(t *testing.T) {
+	readOnlyCases := []string{
+		`SELECT 1`,
+		`SELECT 1; -- trailing line comment`,
+		`SELECT 1; /* trailing block comment */`,
+		`-- leading comment
+SELECT 1;`,
+		`EXPLAIN INSERT INTO t VALUES (1)`,
+		`EXPLAIN (ANALYZE FALSE) DELETE FROM t`,
+		`EXPLAIN ANALYZE SELECT 1`,
+		`EXPLAIN (ANALYZE, BUFFERS) SELECT 1`,
+		`EXPLAIN (ANALYZE TRUE, FORMAT JSON) SELECT 1`,
+	}
+	for _, q := range readOnlyCases {
+		if !isReadOnlySQL(q) {
+			t.Errorf("isReadOnlySQL(%q) = false, want true", q)
+		}
+	}
+
+	writeCases := []string{
+		`INSERT INTO t VALUES (1)`,
+		`EXPLAIN ANALYZE INSERT INTO t VALUES (1)`,
+		`EXPLAIN ANALYSE UPDATE t SET a = 1`,
+		`EXPLAIN (ANALYZE) DELETE FROM t`,
+		`EXPLAIN (ANALYZE TRUE, BUFFERS) INSERT INTO t VALUES (1)`,
+		`EXPLAIN (ANALYZE ON) DELETE FROM t`,
+		`SELECT 1; INSERT INTO t VALUES (1)`,
+		`SELECT 1; @invalid`,
+	}
+	for _, q := range writeCases {
+		if isReadOnlySQL(q) {
+			t.Errorf("isReadOnlySQL(%q) = true, want false", q)
+		}
+	}
+
+	for _, typ := range []string{"UBIGINT", "ubigint", "BIGINT UNSIGNED", "UINT64"} {
+		if got := arrowFormatForSQLType(typ); got != "L" {
+			t.Errorf("arrowFormatForSQLType(%q) = %q, want %q", typ, got, "L")
+		}
+	}
+	if got := arrowFormatForSQLType("BIGINT"); got != "l" {
+		t.Errorf("arrowFormatForSQLType(BIGINT) = %q, want l", got)
+	}
+}

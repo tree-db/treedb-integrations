@@ -363,15 +363,84 @@ func isStandaloneTxControl(sqlText string) bool {
 	return false
 }
 
+func isReadOnlyExplain(rest string) bool {
+	analyze := false
+	cur := skipSQLSpaceAndComments(rest)
+	if strings.HasPrefix(cur, "(") {
+		depth := 0
+		end := -1
+		for i := 0; i < len(cur); i++ {
+			switch cur[i] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+				if depth == 0 {
+					end = i
+				}
+			}
+			if end >= 0 {
+				break
+			}
+		}
+		if end < 0 {
+			return false
+		}
+		opts := cur[1:end]
+		cur = skipSQLSpaceAndComments(cur[end+1:])
+		for _, opt := range strings.Split(opts, ",") {
+			k, rem := nextSQLKeyword(opt)
+			if k == "ANALYZE" || k == "ANALYSE" {
+				val, _ := nextSQLKeyword(rem)
+				if val == "" || val == "TRUE" || val == "ON" || val == "1" {
+					analyze = true
+				}
+			}
+		}
+	} else {
+		for {
+			kw, next := nextSQLKeyword(cur)
+			switch kw {
+			case "ANALYZE", "ANALYSE":
+				analyze = true
+				cur = next
+				continue
+			case "VERBOSE", "COSTS", "SETTINGS", "GENERIC_PLAN", "BUFFERS", "WAL", "TIMING", "SUMMARY", "MEMORY", "QUERY", "PLAN":
+				cur = next
+				continue
+			}
+			break
+		}
+	}
+	if !analyze {
+		return true
+	}
+	target, _ := nextSQLKeyword(cur)
+	switch target {
+	case "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "VALUES":
+		return true
+	default:
+		return false
+	}
+}
+
 func isReadOnlySQL(sqlText string) bool {
 	stmts := splitSQLStatements(sqlText)
 	if len(stmts) == 0 {
 		return true
 	}
 	for _, stmt := range stmts {
-		first, _ := nextSQLKeyword(stmt)
+		trimmed := skipSQLSpaceAndComments(stmt)
+		if trimmed == "" {
+			continue
+		}
+		first, rest := nextSQLKeyword(trimmed)
 		switch first {
-		case "SELECT", "WITH", "EXPLAIN", "SHOW", "DESCRIBE", "DESC", "VALUES":
+		case "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "VALUES":
+		case "EXPLAIN":
+			if !isReadOnlyExplain(rest) {
+				return false
+			}
 		default:
 			return false
 		}
@@ -1058,7 +1127,9 @@ func arrowFormatForKind(kind tdsql.ColumnBatchKind) (string, error) {
 func arrowFormatForSQLType(sqlType string) string {
 	t := strings.ToUpper(strings.TrimSpace(sqlType))
 	switch {
-	case strings.Contains(t, "UINT") || strings.Contains(t, "UNSIGNED"):
+	case strings.Contains(t, "UINT") || strings.Contains(t, "UBIGINT") ||
+		strings.Contains(t, "USMALLINT") || strings.Contains(t, "UTINYINT") ||
+		strings.Contains(t, "UNSIGNED"):
 		return "L"
 	case strings.Contains(t, "INT"):
 		return "l"

@@ -691,6 +691,7 @@ fn validate_column_batch(batch: &ColumnBatch) -> Result<()> {
                 ));
             }
             ColumnData::Utf8 { offsets, data } | ColumnData::Bytes { offsets, data } => {
+                let is_utf8 = matches!(&col.data, ColumnData::Utf8 { .. });
                 if rows == 0 {
                     if !offsets.is_empty() && !(offsets.len() == 1 && offsets[0] == 0) {
                         return Err(Error::new(
@@ -743,6 +744,28 @@ fn validate_column_batch(batch: &ColumnBatch) -> Result<()> {
                         ));
                     }
                     prev = off;
+                }
+                if is_utf8 {
+                    for r in 0..rows {
+                        let is_null = col
+                            .null_bitmap
+                            .as_ref()
+                            .is_some_and(|bm| !bm.is_empty() && ((bm[r >> 3] >> (r & 7)) & 1 == 1));
+                        if is_null {
+                            continue;
+                        }
+                        let start = offsets[r] as usize;
+                        let end = offsets[r + 1] as usize;
+                        if std::str::from_utf8(&data[start..end]).is_err() {
+                            return Err(Error::new(
+                                StatusCode::InvalidArg,
+                                format!(
+                                    "column {idx} ({:?}) row {r} contains invalid UTF-8 bytes [{start}..{end}]",
+                                    col.name
+                                ),
+                            ));
+                        }
+                    }
                 }
             }
             _ => {}
@@ -1284,6 +1307,39 @@ mod tests {
         .err()
         .expect("expected error for non-monotonic offsets");
         assert_eq!(err.code, StatusCode::InvalidArg);
+
+        // UTF-8 offset splitting a multibyte character ("é" = 0xC3 0xA9)
+        let err = ArrowArrayStream::from_column_batch(ColumnBatch {
+            num_rows: 2,
+            columns: vec![ColumnBuffer {
+                name: "s".to_string(),
+                col_type: "TEXT".to_string(),
+                null_bitmap: None,
+                data: ColumnData::Utf8 {
+                    offsets: vec![0, 1, 2],
+                    data: "é".as_bytes().to_vec(),
+                },
+            }],
+        })
+        .err()
+        .expect("expected error for split multibyte UTF-8");
+        assert_eq!(err.code, StatusCode::InvalidArg);
+
+        // Arbitrary non-UTF-8 bytes in ColumnData::Bytes remain allowed
+        let mut bytes_stream = ArrowArrayStream::from_column_batch(ColumnBatch {
+            num_rows: 1,
+            columns: vec![ColumnBuffer {
+                name: "raw".to_string(),
+                col_type: "BYTEA".to_string(),
+                null_bitmap: None,
+                data: ColumnData::Bytes {
+                    offsets: vec![0, 2],
+                    data: vec![0xFF, 0xFE],
+                },
+            }],
+        })
+        .expect("Bytes column should accept non-UTF-8 payload");
+        bytes_stream.release();
     }
 
     #[test]

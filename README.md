@@ -8,7 +8,7 @@ Ecosystem connectors and non-Go embedded bindings for [TreeDB](https://github.co
 - **`geth-ethdb/`** — `go-ethereum/ethdb` KeyValueStore adapter
 - **`luxo-fieldnotes/`** — Single-binary [Luxo](https://github.com/light-speak/luxo) + embedded TreeDB + in-process `pgwire` reference app
 - **`postgres-fdw/`** — PostgreSQL 17 Foreign Data Wrapper (C extension + Go bridge)
-- **`python/treedb_client/`** — Sync HTTP / `native-wire-tcp` Python client for the TreeDB document service
+- **`python/treedb_client/`** — Sync (`TreeDBClient`) and stdlib `asyncio` (`AsyncTreeDBClient`) HTTP / `TDB1` native-wire TCP Python client for the TreeDB document service
 - **`python/treedb_haystack/`** — Haystack integration package over `treedb-client`
 - **`docs/TDB1_WIRE_PROTOCOL.md`** & **`conformance/tdb1/`** — Frozen `TDB1` v1.1 binary wire protocol specification, Go-verified cross-language golden conformance vectors (`vectors.json`), and live HTTP + `TDB1` TCP test server (`cmd/tdb1-testserver`)
 
@@ -17,6 +17,6 @@ Ecosystem connectors and non-Go embedded bindings for [TreeDB](https://github.co
 | Mode | Package / Path | Runtime |
 | --- | --- | --- |
 | **Embedded (in-process, no server)** | Go (`treedb.dev`), Rust (`rust/treedb/`), Python (`python/treedb/` / `treedb-embedded`) | Local directory (`index.db`, WAL, value log) with exclusive writer lock ([Python benchmarks](https://treedb.dev/benchmarks#python-embedded)) |
-| **Client/Server** | Python (`python/treedb_client/` / `treedb-client`), Haystack (`python/treedb_haystack/`) | Connects over HTTP or `native-wire-tcp` to a running TreeDB document service |
+| **Client/Server** | Python (`python/treedb_client/` / `treedb-client`, sync + `asyncio`), Haystack (`python/treedb_haystack/`) | Connects over HTTP or `TDB1` `native-wire-tcp` to a running TreeDB document service |
 
 > **Pre-Alpha & Runtime Caveats:** On-disk formats may change between `v0.1.x` pre-alpha releases. Embedded Rust/Python bindings embed the Go runtime in-process, so `os.fork()` (including Linux Python `multiprocessing` default `fork`) is unsupported — use `multiprocessing.get_context("spawn")`.

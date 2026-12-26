@@ -14,9 +14,43 @@ from .errors import TreeDBConfigError, TreeDBProtocolError, TreeDBTimeoutError, 
 
 _HEADER = struct.Struct("<4sHHHHIQQQ")
 _MAX_FRAME = 16 << 20
+_MAX_SECTIONS = 64
 _MAX_DETERMINISTIC_NAME = 128
 _MAX_BYTE_VECTOR_ITEMS = 1 << 20
+_FRAME_REQUIRED_FLAGS_MASK = 0x0000FFFF
+_FRAME_KNOWN_REQUIRED_FLAGS = 0x00000001
 _CRITICAL_SECTION_IDS = frozenset((134, 135, 136, 137, 138, 139))
+
+
+def _encode_header(frame_type, body_len, *, request_id=0, stream_id=0, flags=0, version_major=1, version_minor=1):
+    try:
+        return _HEADER.pack(b"TDB1", 40, version_major, version_minor, frame_type, flags, stream_id, request_id, body_len)
+    except struct.error as exc:
+        raise TreeDBConfigError("native frame header field is out of range") from exc
+
+
+def _decode_header(raw, *, max_frame_size=_MAX_FRAME):
+    if len(raw) < _HEADER.size:
+        raise TreeDBProtocolError("short native frame header", native_error_code=1)
+    magic, header_len, major, minor, frame_type, flags, stream_id, request_id, body_len = _HEADER.unpack(raw[:_HEADER.size])
+    if magic != b"TDB1":
+        raise TreeDBProtocolError("invalid native frame magic", native_error_code=1)
+    if header_len < _HEADER.size:
+        raise TreeDBProtocolError("native header_len < 40", native_error_code=1)
+    if header_len > _HEADER.size:
+        raise TreeDBProtocolError("native header_len > 40", native_error_code=16)
+    if frame_type < 1 or frame_type > 10:
+        raise TreeDBProtocolError("unknown native frame type", native_error_code=6)
+    if (flags & _FRAME_REQUIRED_FLAGS_MASK) & ~_FRAME_KNOWN_REQUIRED_FLAGS:
+        raise TreeDBProtocolError("unknown required native frame flag", native_error_code=3)
+    frame_len = header_len + body_len
+    if frame_len >= 1 << 64:
+        raise TreeDBProtocolError("native frame length overflow", native_error_code=1)
+    if frame_len > max_frame_size:
+        raise TreeDBProtocolError("native frame exceeds max_frame_size", native_error_code=16)
+    if major != 1 or minor != 1:
+        raise TreeDBProtocolError("unsupported native protocol version", native_error_code=2)
+    return major, minor, frame_type, flags, stream_id, request_id, body_len
 
 
 def _uint(value):
@@ -35,21 +69,51 @@ def _read_uint(data, offset):
     start = offset
     for shift in range(0, 70, 7):
         if offset >= len(data):
-            raise TreeDBProtocolError("truncated native varint")
+            raise TreeDBProtocolError("truncated native varint", native_error_code=1)
         byte = data[offset]
         offset += 1
         if shift == 63 and byte > 1:
-            raise TreeDBProtocolError("overflowed native varint")
+            raise TreeDBProtocolError("overflowed native varint", native_error_code=1)
         value |= (byte & 127) << shift
         if byte < 128:
             if offset - start > 1 and byte == 0:
-                raise TreeDBProtocolError("nonminimal native varint")
+                raise TreeDBProtocolError("nonminimal native varint", native_error_code=1)
             return value, offset
-    raise TreeDBProtocolError("overflowed native varint")
+    raise TreeDBProtocolError("overflowed native varint", native_error_code=1)
 
 
 def _bytes(value):
     return _uint(len(value)) + value
+
+
+def _encode_collection_ref(name=None, *, handle=None):
+    if (name is None) == (handle is None):
+        raise TreeDBConfigError("collection ref requires exactly one of name or handle")
+    if name is not None:
+        if not isinstance(name, str) or not name:
+            raise TreeDBConfigError("native collection name is required")
+        return b"\x01" + name.encode("utf-8", errors="strict")
+    return b"\x02" + _uint(handle)
+
+
+def _decode_collection_ref(payload):
+    if not payload:
+        raise TreeDBProtocolError("empty native collection ref", native_error_code=1)
+    tag = payload[0]
+    if tag == 1:
+        try:
+            name = payload[1:].decode("utf-8", errors="strict")
+        except UnicodeError as exc:
+            raise TreeDBProtocolError("invalid UTF-8 collection ref name", native_error_code=1) from exc
+        if not name:
+            raise TreeDBProtocolError("empty native collection ref name", native_error_code=1)
+        return "name", name
+    if tag == 2:
+        handle, offset = _read_uint(payload, 1)
+        if offset != len(payload):
+            raise TreeDBProtocolError("trailing bytes in handle collection ref", native_error_code=1)
+        return "handle", handle
+    raise TreeDBProtocolError("unknown native collection ref tag", native_error_code=1)
 
 
 def _section(section_id, value, *, critical=None):
@@ -58,39 +122,51 @@ def _section(section_id, value, *, critical=None):
     return _uint(section_id) + _uint(1 if critical else 0) + _bytes(value)
 
 
-def _section_items(body):
+def _section_items(body, *, max_sections=_MAX_SECTIONS, max_section_len=_MAX_FRAME):
     result = []
     offset = 0
     count = 0
     while offset < len(body):
+        if count >= max_sections:
+            raise TreeDBProtocolError("invalid native section bounds or flags", native_error_code=16)
         section_id, offset = _read_uint(body, offset)
         flags, offset = _read_uint(body, offset)
+        if flags & ~1:
+            raise TreeDBProtocolError("invalid native section bounds or flags", native_error_code=3)
         size, offset = _read_uint(body, offset)
+        if size > max_section_len:
+            raise TreeDBProtocolError("invalid native section bounds or flags", native_error_code=16)
+        if size > len(body) - offset:
+            raise TreeDBProtocolError("invalid native section bounds or flags", native_error_code=1)
         count += 1
-        if count > 64 or flags & ~1 or size > len(body) - offset:
-            raise TreeDBProtocolError("invalid native section bounds or flags")
         result.append((section_id, flags, body[offset:offset + size]))
         offset += size
     return result
 
 
-def _sections(body, known, required_critical=()):
+def _sections(body, known, required_critical=(), *, max_sections=_MAX_SECTIONS, max_section_len=_MAX_FRAME):
     result = {}
     offset = 0
     count = 0
     while offset < len(body):
+        if count >= max_sections:
+            raise TreeDBProtocolError("invalid native section bounds or flags", native_error_code=16)
         section_id, offset = _read_uint(body, offset)
         flags, offset = _read_uint(body, offset)
+        if flags & ~1:
+            raise TreeDBProtocolError("invalid native section bounds or flags", native_error_code=3)
         size, offset = _read_uint(body, offset)
+        if size > max_section_len:
+            raise TreeDBProtocolError("invalid native section bounds or flags", native_error_code=16)
+        if size > len(body) - offset:
+            raise TreeDBProtocolError("invalid native section bounds or flags", native_error_code=1)
         count += 1
-        if count > 64 or flags & ~1 or size > len(body) - offset:
-            raise TreeDBProtocolError("invalid native section bounds or flags")
         if section_id in result:
-            raise TreeDBProtocolError("duplicate native section")
+            raise TreeDBProtocolError("duplicate native section", native_error_code=6)
         if section_id not in known and flags & 1:
-            raise TreeDBProtocolError("unknown critical native section")
+            raise TreeDBProtocolError("unknown critical native section", native_error_code=3)
         if section_id in required_critical and flags != 1:
-            raise TreeDBProtocolError("required native section is not critical")
+            raise TreeDBProtocolError("required native section is not critical", native_error_code=3)
         result[section_id] = body[offset:offset + size]
         offset += size
     return result
@@ -257,16 +333,24 @@ def _typed_upsert_response(body, generation, rows):
     return values[2], values[3]
 
 
-def _decode_vector(data, expected):
+def _decode_vector(data, expected=None, *, max_items=_MAX_BYTE_VECTOR_ITEMS, max_bytes=_MAX_FRAME):
     count, offset = _read_uint(data, 0)
-    if count != expected or count > len(data) - offset:
-        raise TreeDBProtocolError("native vector count mismatch")
+    if count > max_items:
+        raise TreeDBProtocolError("native vector count exceeds limit", native_error_code=16)
+    if (expected is not None and count != expected) or count > len(data) - offset:
+        raise TreeDBProtocolError("native vector count mismatch", native_error_code=1)
     lengths = []
+    total = 0
     for _ in range(count):
         size, offset = _read_uint(data, offset)
+        if total + size >= 1 << 64:
+            raise TreeDBProtocolError("native vector payload overflow", native_error_code=1)
+        total += size
+        if total > max_bytes:
+            raise TreeDBProtocolError("native vector payload exceeds limit", native_error_code=16)
         lengths.append(size)
-    if sum(lengths) != len(data) - offset:
-        raise TreeDBProtocolError("native vector payload mismatch")
+    if total != len(data) - offset:
+        raise TreeDBProtocolError("native vector payload mismatch", native_error_code=1)
     values = []
     for size in lengths:
         values.append(data[offset:offset + size])
@@ -885,24 +969,144 @@ def _dense_response(body, top_k, version=2, *, query_mode=None, quantized_index_
     return ids, docs, scores, candidates, work
 
 
+def _parse_native_address(address, timeout):
+    if timeout is None or timeout <= 0:
+        raise TreeDBConfigError("native transport requires a positive timeout")
+    try:
+        if address.startswith("["):
+            host, port = address[1:].split("]:")
+            ip = ipaddress.IPv6Address(host)
+        else:
+            host, port = address.split(":")
+            ip = ipaddress.IPv4Address(host)
+        port = int(port)
+        if "%" in host or not 0 < port <= 65535:
+            raise ValueError()
+    except (AttributeError, ValueError):
+        raise TreeDBConfigError("native_address requires numeric IPv4:port or [IPv6]:port without a zone") from None
+    family = socket.AF_INET if ip.version == 4 else socket.AF_INET6
+    host_str = str(ip)
+    sockaddr = (host_str, port) if ip.version == 4 else (host_str, port, 0, 0)
+    return family, host_str, port, sockaddr
+
+
+def _decode_error_section(payload):
+    code, offset = _read_uint(payload, 0)
+    if offset >= len(payload) or payload[offset] > 1:
+        raise TreeDBProtocolError("invalid native error retry flag", native_error_code=1)
+    retryable = payload[offset] == 1
+    size, offset = _read_uint(payload, offset + 1)
+    if size != len(payload) - offset:
+        raise TreeDBProtocolError("invalid native error message", native_error_code=1)
+    return code, retryable, payload[offset:].decode("utf-8", errors="replace")
+
+
+def _raise_error_frame_payload(payload, *, dense_proof=False, dense_version=0, dense_score_plane=False):
+    if dense_proof and dense_version == 0:
+        dense_version = 2
+    if dense_version == 3:
+        dense_score_plane = True
+    known = {2}
+    if dense_proof:
+        known.add(134)
+        if dense_score_plane:
+            known.add(136)
+    sections = {}
+    duplicates = set()
+    section_error = None
+    for section_id, section_flags, section_value in _section_items(payload):
+        if section_id in sections:
+            duplicates.add(section_id)
+            if section_error is None:
+                section_error = TreeDBProtocolError("duplicate native section")
+            continue
+        if section_id not in known and section_error is None:
+            if dense_version == 4:
+                section_error = TreeDBProtocolError("unexpected normalized dense error section")
+            elif section_flags & 1:
+                section_error = TreeDBProtocolError("unknown critical native section")
+        required_critical = (
+            section_id == 134 and dense_proof
+            or section_id == 136 and dense_score_plane
+        )
+        if required_critical and section_flags != 1 and section_error is None:
+            section_error = TreeDBProtocolError("required native section is not critical")
+        if dense_version == 4 and section_id == 2 and section_flags != 0 and section_error is None:
+            section_error = TreeDBProtocolError("normalized dense error metadata must not be critical")
+        sections[section_id] = section_value
+    work = score_plane = None
+    work_error = score_plane_error = None
+    if dense_proof and 134 in sections and 134 not in duplicates:
+        try:
+            work = _dense_work(sections[134])
+        except TreeDBProtocolError as exc:
+            work_error = exc
+    if dense_score_plane and 136 in sections and 136 not in duplicates:
+        from ._dense_work import DenseScorePlaneProof
+        try:
+            score_plane = DenseScorePlaneProof.from_dict(
+                _dense_score_plane(sections[136], 2 if dense_version == 4 else 1)
+            )
+        except (ValueError, TypeError, KeyError, UnicodeError, TreeDBProtocolError) as exc:
+            score_plane_error = exc
+    if section_error is not None:
+        raise TreeDBProtocolError(str(section_error), dense_work=work, score_plane=score_plane) from section_error
+    if 134 in sections and not dense_proof:
+        raise TreeDBProtocolError("unexpected native dense error work", score_plane=score_plane)
+    if 2 not in sections:
+        raise TreeDBProtocolError("native error section missing", dense_work=work, score_plane=score_plane)
+    try:
+        code, _retryable, message = _decode_error_section(sections[2])
+    except TreeDBProtocolError as exc:
+        raise TreeDBProtocolError(str(exc), dense_work=work, score_plane=score_plane) from exc
+    if 136 in sections and not dense_score_plane:
+        raise TreeDBProtocolError("unexpected native dense score-plane proof", dense_work=work)
+    if work_error is not None:
+        raise TreeDBProtocolError("invalid native dense work proof", score_plane=score_plane) from work_error
+    if score_plane_error is not None:
+        raise TreeDBProtocolError("invalid native dense score-plane proof", dense_work=work) from score_plane_error
+    raise TreeDBProtocolError(
+        f"native error {code}: {message}",
+        dense_work=work, score_plane=score_plane, native_error_code=code,
+    )
+
+
+def _parse_hello_ok(payload, current_limit):
+    hello = _sections(payload, {3})
+    if 3 not in hello:
+        raise TreeDBProtocolError("native hello capabilities missing")
+    capabilities = _string_map(hello[3])
+    if capabilities.get("protocol") != "treedb-native-wire":
+        raise TreeDBProtocolError("wrong native protocol capability")
+    server_limit = int(capabilities.get("max_frame_size", "0"))
+    if server_limit < 40:
+        raise TreeDBProtocolError("native frame capability missing")
+    return capabilities, min(current_limit, server_limit)
+
+
+def _prepare_command_frame(command_id, version, sections, capabilities, capability):
+    if str(version) not in capabilities.get(capability, "").split(","):
+        raise TreeDBProtocolError(f"native capability {capability}/{version} unavailable")
+    body = _section(1, _uint(command_id) + _uint(version) + b"\x00") + sections
+    dense = command_id == 64 and version in (2, 3)
+    dense_score_plane = version == 3
+    if command_id == 64 and version == 4:
+        request_sections = _sections(sections, {4, 129, 137, 139}, {137, 139})
+        if not {4, 129, 137} <= request_sections.keys():
+            raise TreeDBProtocolError("normalized dense request sections are missing")
+        dense = 139 in request_sections
+        if dense:
+            options = request_sections[137]
+            _, options_offset = _read_uint(options, 0)
+            _, options_offset = _read_uint(options, options_offset)
+            mode, _ = _read_uint(options, options_offset)
+            dense_score_plane = mode == 2
+    return body, dense, version if command_id == 64 else 0, dense_score_plane
+
+
 class _NativeConnection:
     def __init__(self, address, timeout):
-        if timeout is None or timeout <= 0:
-            raise TreeDBConfigError("native transport requires a positive timeout")
-        try:
-            if address.startswith("["):
-                host, port = address[1:].split("]:")
-                ip = ipaddress.IPv6Address(host)
-            else:
-                host, port = address.split(":")
-                ip = ipaddress.IPv4Address(host)
-            port = int(port)
-            if "%" in host or not 0 < port <= 65535:
-                raise ValueError()
-        except (AttributeError, ValueError):
-            raise TreeDBConfigError("native_address requires numeric IPv4:port or [IPv6]:port without a zone") from None
-        self.family = socket.AF_INET if ip.version == 4 else socket.AF_INET6
-        self.address = (str(ip), port) if ip.version == 4 else (str(ip), port, 0, 0)
+        self.family, self.host, self.port, self.address = _parse_native_address(address, timeout)
         self.timeout = timeout
         self.socket = None
         self.closed = False
@@ -939,84 +1143,21 @@ class _NativeConnection:
         if remaining <= 0:
             raise TimeoutError("native request deadline expired")
         self.socket.settimeout(remaining)
-        self.socket.sendall(_HEADER.pack(b"TDB1", 40, 1, 1, frame_type, 0, 0, self.request_id, len(body)) + body)
-        magic, size, major, minor, kind, flags, stream, request, count = _HEADER.unpack(self._read(40, deadline))
-        if (magic, size, major, minor, flags, stream, request) != (b"TDB1", 40, 1, 1, 0, 0, self.request_id) or count + 40 > self.limit:
+        self.socket.sendall(_encode_header(frame_type, len(body), request_id=self.request_id) + body)
+        raw_header = self._read(40, deadline)
+        try:
+            _, _, kind, flags, stream, request, count = _decode_header(raw_header, max_frame_size=self.limit)
+        except TreeDBProtocolError as exc:
+            raise TreeDBProtocolError("invalid native response header", native_error_code=exc.native_error_code) from exc
+        if (flags, stream, request) != (0, 0, self.request_id):
             raise TreeDBProtocolError("invalid native response header")
         payload = self._read(count, deadline)
         if kind == 6:
-            if dense_proof and dense_version == 0:
-                dense_version = 2
-            if dense_version == 3:
-                dense_score_plane = True
-            known = {2}
-            if dense_proof:
-                known.add(134)
-                if dense_score_plane:
-                    known.add(136)
-            sections = {}
-            duplicates = set()
-            section_error = None
-            for section_id, section_flags, section_value in _section_items(payload):
-                if section_id in sections:
-                    duplicates.add(section_id)
-                    if section_error is None:
-                        section_error = TreeDBProtocolError("duplicate native section")
-                    continue
-                if section_id not in known and section_error is None:
-                    if dense_version == 4:
-                        section_error = TreeDBProtocolError("unexpected normalized dense error section")
-                    elif section_flags & 1:
-                        section_error = TreeDBProtocolError("unknown critical native section")
-                required_critical = (
-                    section_id == 134 and dense_proof
-                    or section_id == 136 and dense_score_plane
-                )
-                if required_critical and section_flags != 1 and section_error is None:
-                    section_error = TreeDBProtocolError("required native section is not critical")
-                if dense_version == 4 and section_id == 2 and section_flags != 0 and section_error is None:
-                    section_error = TreeDBProtocolError("normalized dense error metadata must not be critical")
-                sections[section_id] = section_value
-            work = score_plane = None
-            work_error = score_plane_error = None
-            if dense_proof and 134 in sections and 134 not in duplicates:
-                try:
-                    work = _dense_work(sections[134])
-                except TreeDBProtocolError as exc:
-                    work_error = exc
-            if dense_score_plane and 136 in sections and 136 not in duplicates:
-                from ._dense_work import DenseScorePlaneProof
-                try:
-                    score_plane = DenseScorePlaneProof.from_dict(
-                        _dense_score_plane(sections[136], 2 if dense_version == 4 else 1)
-                    )
-                except (ValueError, TypeError, KeyError, UnicodeError, TreeDBProtocolError) as exc:
-                    score_plane_error = exc
-            if section_error is not None:
-                raise TreeDBProtocolError(str(section_error), dense_work=work, score_plane=score_plane) from section_error
-            if 134 in sections and not dense_proof:
-                raise TreeDBProtocolError("unexpected native dense error work", score_plane=score_plane)
-            if 2 not in sections:
-                raise TreeDBProtocolError("native error section missing", dense_work=work, score_plane=score_plane)
-            error = sections[2]
-            try:
-                code, offset = _read_uint(error, 0)
-                if offset >= len(error) or error[offset] > 1:
-                    raise TreeDBProtocolError("invalid native error retry flag")
-                size, offset = _read_uint(error, offset + 1)
-                if size != len(error) - offset:
-                    raise TreeDBProtocolError("invalid native error message")
-            except TreeDBProtocolError as exc:
-                raise TreeDBProtocolError(str(exc), dense_work=work, score_plane=score_plane) from exc
-            if 136 in sections and not dense_score_plane:
-                raise TreeDBProtocolError("unexpected native dense score-plane proof", dense_work=work)
-            if work_error is not None:
-                raise TreeDBProtocolError("invalid native dense work proof", score_plane=score_plane) from work_error
-            if score_plane_error is not None:
-                raise TreeDBProtocolError("invalid native dense score-plane proof", dense_work=work) from score_plane_error
-            raise TreeDBProtocolError(
-                f"native error {code}: {error[offset:].decode('utf-8', errors='replace')}",
-                dense_work=work, score_plane=score_plane, native_error_code=code,
+            _raise_error_frame_payload(
+                payload,
+                dense_proof=dense_proof,
+                dense_version=dense_version,
+                dense_score_plane=dense_score_plane,
             )
         if kind != response_type:
             raise TreeDBProtocolError("unexpected native response frame")
@@ -1040,35 +1181,13 @@ class _NativeConnection:
                         raise TimeoutError("native connection deadline expired")
                     self.socket.settimeout(remaining)
                     self.socket.connect(self.address)
-                    hello = _sections(self._round_trip(1, b"", 2, deadline), {3})
-                    if 3 not in hello:
-                        raise TreeDBProtocolError("native hello capabilities missing")
-                    self.capabilities = _string_map(hello[3])
-                    if self.capabilities.get("protocol") != "treedb-native-wire":
-                        raise TreeDBProtocolError("wrong native protocol capability")
-                    server_limit = int(self.capabilities.get("max_frame_size", "0"))
-                    if server_limit < 40:
-                        raise TreeDBProtocolError("native frame capability missing")
-                    self.limit = min(self.limit, server_limit)
-                if str(version) not in self.capabilities.get(capability, "").split(","):
-                    raise TreeDBProtocolError(f"native capability {capability}/{version} unavailable")
-                body = _section(1, _uint(command_id) + _uint(version) + b"\x00") + sections
-                dense = command_id == 64 and version in (2, 3)
-                dense_score_plane = version == 3
-                if command_id == 64 and version == 4:
-                    request_sections = _sections(sections, {4, 129, 137, 139}, {137, 139})
-                    if not {4, 129, 137} <= request_sections.keys():
-                        raise TreeDBProtocolError("normalized dense request sections are missing")
-                    dense = 139 in request_sections
-                    if dense:
-                        options = request_sections[137]
-                        _, options_offset = _read_uint(options, 0)
-                        _, options_offset = _read_uint(options, options_offset)
-                        mode, _ = _read_uint(options, options_offset)
-                        dense_score_plane = mode == 2
+                    self.capabilities, self.limit = _parse_hello_ok(self._round_trip(1, b"", 2, deadline), self.limit)
+                body, dense, dense_version, dense_score_plane = _prepare_command_frame(
+                    command_id, version, sections, self.capabilities, capability
+                )
                 return self._round_trip(
                     3, body, 4, deadline, dense_proof=dense,
-                    dense_version=version if command_id == 64 else 0,
+                    dense_version=dense_version,
                     dense_score_plane=dense_score_plane,
                 )
             except TimeoutError as exc:

@@ -340,7 +340,7 @@ class NativeDenseV4Tests(unittest.TestCase):
 
     def test_v4_diagnostics_bind_receipt_to_the_same_snapshot_owner(self):
         raw = bytes.fromhex(
-            (_support.REPO_ROOT / "TreeDB/nativewire/testdata/dense_work_v1.hex")
+            (_support.PACKAGE_ROOT / "tests" / "testdata" / "dense_work_v1.hex")
             .read_text()
             .strip()
         )
@@ -386,7 +386,7 @@ class NativeDenseV4Tests(unittest.TestCase):
 
     def test_v4_exact_error_work_is_reclassified_as_consistency_unavailable(self):
         raw = bytes.fromhex(
-            (_support.REPO_ROOT / "TreeDB/nativewire/testdata/dense_work_v1.hex")
+            (_support.PACKAGE_ROOT / "tests" / "testdata" / "dense_work_v1.hex")
             .read_text()
             .strip()
         )

@@ -48,7 +48,7 @@ class NativeCodecTests(unittest.TestCase):
             _decode_native_dense_document_json(b'{"id":', reject_duplicates=True)
 
     def test_typed_quantized_dense_uses_v3_and_owned_score_plane(self):
-        raw_work = bytes.fromhex((_support.REPO_ROOT / "TreeDB/nativewire/testdata/dense_work_v1.hex").read_text().strip())
+        raw_work = bytes.fromhex((_support.PACKAGE_ROOT / "tests" / "testdata" / "dense_work_v1.hex").read_text().strip())
         work_values, work_offset = [], 0
         for _ in range(38):
             value, work_offset = _read_uint(raw_work, work_offset)
@@ -1248,7 +1248,7 @@ class NativeCodecTests(unittest.TestCase):
 
     def test_typed_response_golden_and_version_rejection(self):
         meta = bytes.fromhex("0201000001000000000000f03f")
-        raw_work = bytes.fromhex((_support.REPO_ROOT / "TreeDB/nativewire/testdata/dense_work_v1.hex").read_text().strip())
+        raw_work = bytes.fromhex((_support.PACKAGE_ROOT / "tests" / "testdata" / "dense_work_v1.hex").read_text().strip())
         sections = _section(102, _vector([b"a"])) + _section(103, _vector([b"{}"])) + _section(134, raw_work)
         self.assertEqual(_dense_response(sections + _section(130, meta), 1), ([b"a"], [b"{}"], (1.0,), 1, _dense_work(raw_work)))
         for tag in (0, 1, 3):
@@ -1258,7 +1258,7 @@ class NativeCodecTests(unittest.TestCase):
             _dense_response(sections + _section(130, meta), 0)
 
     def test_dense_work_strict_owned_and_error_envelopes(self):
-        raw = bytes.fromhex((_support.REPO_ROOT / "TreeDB/nativewire/testdata/dense_work_v1.hex").read_text().strip())
+        raw = bytes.fromhex((_support.PACKAGE_ROOT / "tests" / "testdata" / "dense_work_v1.hex").read_text().strip())
         work = _dense_work(raw)
         data = asdict(work)
         self.assertEqual(DenseSearchWork.from_dict(data), work)
@@ -1410,7 +1410,7 @@ class NativeCodecTests(unittest.TestCase):
 
     def test_dense_document_overflow_preserves_proof(self):
         from test_client import FixtureServer, SAMPLE_INDEX
-        raw_work = bytes.fromhex((_support.REPO_ROOT / "TreeDB/nativewire/testdata/dense_work_v1.hex").read_text().strip())
+        raw_work = bytes.fromhex((_support.PACKAGE_ROOT / "tests" / "testdata" / "dense_work_v1.hex").read_text().strip())
         document = {"id": "a", "embedding": [10 ** 400]}
         raw_doc = json.dumps(document).encode()
         values, offset = [], 0

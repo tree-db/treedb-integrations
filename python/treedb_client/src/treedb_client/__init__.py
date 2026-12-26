@@ -1,5 +1,6 @@
 """Python client for TreeDB's pre-alpha document service."""
 
+from .async_client import AsyncTreeDBClient
 from .client import TreeDBClient
 from .errors import (
     CommitAmbiguousError,
@@ -61,6 +62,7 @@ from .models import (
 )
 
 __all__ = [
+    "AsyncTreeDBClient",
     "BenchmarkVectorIndexOptions",
     "BenchmarkVectorSearchIDsResponse",
     "BenchmarkVectorSearchResponse",

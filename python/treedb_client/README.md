@@ -2,8 +2,10 @@
 
 > **Looking for embedded local-file access (no server)?** Use [`treedb-embedded`](../treedb/README.md) (`import treedb`) instead.
 
-This package is a small synchronous Python client for TreeDB's pre-alpha
-HTTP/JSON document service, with optional native typed transport. It is intended
+This package is a zero-dependency Python client (`>=3.9`) for TreeDB's pre-alpha
+HTTP/JSON document service, with optional native typed `TDB1` TCP transport,
+offering both synchronous (`TreeDBClient`) and stdlib `asyncio`
+(`AsyncTreeDBClient`) APIs. It is intended
 to be the shared base used by a later `treedb-haystack` package, but **does not
 import or require Haystack**.
 
@@ -11,7 +13,8 @@ Service contract: [`docs/TREEDB_DOCUMENT_SERVICE_API.md`](../../../docs/TREEDB_D
 
 ## Scope
 
-- `TreeDBClient(base_url, timeout=...)`
+- `TreeDBClient(base_url, timeout=..., *, native_address=None)` (synchronous)
+- `AsyncTreeDBClient(base_url, timeout=..., *, native_address=None)` (stdlib `asyncio` with `async with` / `await aclose()`, non-blocking HTTP and native event-loop `TDB1` TCP)
 - create/open/ensure index metadata, including declaration-time `scalar_fields`
 - upsert Haystack-shaped documents (`id`, `content`, `embedding`, `meta`)
 - delete by explicit IDs
@@ -37,7 +40,6 @@ Not supported:
   filtered Hybrid with a vector source (`UnsupportedError`, HTTP 501, no fallback)
 - removed `native_runtime` declarations, L2/inner-product ANN and primary int8
   vector indexes; use a derived `scalar_u8` plane for supported quantized serving
-- async client APIs
 - client-side scans or text/vector fallbacks to emulate unsupported TreeDB behavior
 
 TreeDB and this client are pre-alpha; APIs may change with the service contract.
@@ -221,7 +223,7 @@ From the repository root, use a virtual environment for editable installs
 (system Python installations may reject direct writes under PEP 668):
 
 ```sh
-cd clients/python/treedb_client
+cd python/treedb_client
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -e .
@@ -241,16 +243,20 @@ proxy/TLS/auth behavior instead of using the direct reusable connection.
 Unit tests use `unittest` and the standard library:
 
 ```sh
-cd clients/python/treedb_client
-PYTHONPATH=src python3 -m unittest discover -s tests
+cd python/treedb_client
+PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
+
+`tests/test_tdb1_conformance.py` verifies `conformance/tdb1/vectors.json`, and
+`tests/test_async_client.py` automatically runs a live round-trip against
+`conformance/tdb1/cmd/tdb1-testserver` whenever `go` is available on `PATH`.
 
 Optional integration tests start `go run ./cmd/treedb-document-service`, write to
 a temporary TreeDB directory, and restart the service for a persistence/reopen
 smoke:
 
 ```sh
-cd clients/python/treedb_client
+cd python/treedb_client
 TREEDB_CLIENT_RUN_INTEGRATION=1 PYTHONPATH=src python3 -m unittest discover -s tests
 ```
 
@@ -269,6 +275,47 @@ go run ./cmd/treedb-document-service \
   -dir /tmp/treedb-document-service \
   -addr 127.0.0.1:7120 \
   -profile command_wal_durable
+```
+
+## Asyncio Example (`AsyncTreeDBClient`)
+
+`AsyncTreeDBClient` mirrors every `TreeDBClient` method as a coroutine using
+only the Python standard library (`>=3.9`). Native `TDB1` operations
+(`get_many`, typed `upsert_documents`, `replace_source_by_id`,
+`update_metadata_by_id`, and `query_by_embedding` when `native_address` is
+configured) run directly on the `asyncio` event loop over
+`asyncio.open_connection` with zero worker threads, while HTTP JSON / `f32le`
+calls support safe concurrent `asyncio.gather(...)` execution:
+
+```python
+import asyncio
+from treedb_client import AsyncTreeDBClient, Document
+
+
+async def main() -> None:
+    async with AsyncTreeDBClient(
+        "http://127.0.0.1:7120",
+        native_address="127.0.0.1:7121",
+        timeout=10.0,
+    ) as client:
+        health, info = await asyncio.gather(
+            client.health(),
+            client.ensure_index("docs", dimension=3, metric="cosine"),
+        )
+        print(health, info.name)
+
+    async with AsyncTreeDBClient("http://127.0.0.1:7120", timeout=10.0) as http_client:
+        await http_client.upsert_documents(
+            "docs",
+            [Document(id="doc-1", content="hello", embedding=[0.1, 0.2, 0.3])],
+        )
+        res = await http_client.query_by_embedding(
+            "docs", query_embedding=[0.1, 0.2, 0.3], route="exact", top_k=1
+        )
+        print(res.documents[0].id, res.documents[0].score)
+
+
+asyncio.run(main())
 ```
 
 ## Example

@@ -71,7 +71,7 @@ def test_execute_arrow_and_columnar_read_only(tmp_path):
             f"(2, {high_u64}, NULL, false, 'beta'), "
             f"(3, 0, 3.25, NULL, NULL)"
         )
-        db.collection("events").column_store_compact()
+        db.collection("events").compact_column_store()
         db.checkpoint()
 
     # Reopen columnar DB read-only: SELECT & parenthesized SELECT work, writes raise UnsupportedError.

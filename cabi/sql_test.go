@@ -4,10 +4,15 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
+
+	tdsql "treedb.dev/sql"
 )
 
 func TestCABI_SQLParamQueryAndCopyFromRoot(t *testing.T) {
@@ -378,5 +383,361 @@ func TestCABI_SQLQueryColumns(t *testing.T) {
 	}
 	if got := binary.LittleEndian.Uint32(nonEmptyBuf[12:16]); got != 2 {
 		t.Fatalf("non-empty num_rows = %d, want 2", got)
+	}
+}
+
+func TestCABI_SQLQueryArrowStream(t *testing.T) {
+	resetArrowLeakCounters()
+
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "db")
+	opts, _ := json.Marshal(map[string]any{
+		"dir":     dataDir,
+		"profile": "command_wal_durable",
+		"sizing":  "columnar",
+	})
+	h, code, err := openDBFromJSON(string(opts))
+	if err != nil || code != statusOK {
+		t.Fatalf("open: code=%d err=%v", code, err)
+	}
+	defer func() { _ = h.close() }()
+
+	sqlDB, _, err := h.ensureSQLDB()
+	if err != nil {
+		t.Fatalf("ensureSQLDB: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. Create typed columnar table covering int64, float64, bool, utf8 + NULLs.
+	if _, err := sqlDB.ExecContext(ctx, `
+		CREATE TABLE typed_arrow (
+			i BIGINT,
+			f DOUBLE,
+			b BOOLEAN,
+			s TEXT
+		) ENGINE = column WITH (omit_primary_key_index = true) ORDER BY (i)
+	`); err != nil {
+		t.Fatalf("CREATE TABLE typed_arrow: %v", err)
+	}
+
+	rawDBHandle := newHandle(h)
+	defer deleteHandle(rawDBHandle)
+	rawDB := uint64(rawDBHandle)
+
+	// 2. Newly-created table with no typed_column_part yet returns statusErrUnsupported.
+	{
+		stream := newArrowStreamStructForTest()
+		if rc := readArrowStreamTestCall(rawDB, `SELECT i, f, b, s FROM typed_arrow`, stream); rc != statusErrUnsupported {
+			t.Fatalf("no-part empty arrow stream: rc=%d, want statusErrUnsupported (%d)", rc, statusErrUnsupported)
+		}
+		if stream.release != nil {
+			t.Fatal("expected outStream.release == nil on no-part unsupported fallback")
+		}
+	}
+
+	// 3. Multi-batch parity (> 65536 rows: 70000 rows).
+	const totalRows = 70000
+	const chunkSize = 1000
+	for base := 0; base < totalRows; base += chunkSize {
+		var sb strings.Builder
+		sb.WriteString(`INSERT INTO typed_arrow (i, f, b, s) VALUES `)
+		args := make([]any, 0, chunkSize)
+		p := 1
+		for j := 0; j < chunkSize; j++ {
+			if j > 0 {
+				sb.WriteString(",")
+			}
+			r := base + j
+			var iVal, fVal, bVal string
+			if r%7 == 0 {
+				iVal = "NULL"
+			} else {
+				iVal = fmt.Sprintf("%d", r)
+			}
+			if r%5 == 0 {
+				fVal = "NULL"
+			} else {
+				fVal = fmt.Sprintf("%.2f", float64(r)*0.5)
+			}
+			if r%3 == 0 {
+				bVal = "true"
+			} else if r%3 == 1 {
+				bVal = "false"
+			} else {
+				bVal = "NULL"
+			}
+			sb.WriteString(fmt.Sprintf("(%s, %s, %s, $%d)", iVal, fVal, bVal, p))
+			if r%11 == 0 {
+				args = append(args, nil)
+			} else {
+				args = append(args, fmt.Sprintf("s%d", r))
+			}
+			p++
+		}
+		if _, err := sqlDB.ExecContext(ctx, sb.String(), args...); err != nil {
+			t.Fatalf("INSERT chunk base=%d: %v", base, err)
+		}
+	}
+
+	{
+		stream := newArrowStreamStructForTest()
+		if rc := readArrowStreamTestCall(rawDB, `SELECT i, f, b, s FROM typed_arrow`, stream); rc != statusOK {
+			t.Fatalf("multi-batch arrow stream: rc=%d, want statusOK", rc)
+		}
+		schema, src := arrowStreamGetSchemaForTest(stream)
+		if src != 0 || int(schema.n_children) != 4 {
+			t.Fatalf("multi-batch get_schema: rc=%d n_children=%d", src, int(schema.n_children))
+		}
+		arrowSchemaReleaseForTest(schema)
+
+		var gotRows int64
+		var batches int
+		var nullI, nullF, nullB, nullS int64
+		for {
+			arr, nrc, hasData := arrowStreamGetNextForTest(stream)
+			if nrc != 0 {
+				t.Fatalf("get_next batch %d failed: rc=%d err=%s", batches, nrc, arrowStreamGetLastErrorForTest(stream))
+			}
+			if !hasData {
+				break
+			}
+			gotRows += int64(arr.length)
+			_, ncI, _, _ := arrowArrayChildInfoForTest(arr, 0)
+			_, ncF, _, _ := arrowArrayChildInfoForTest(arr, 1)
+			_, ncB, _, _ := arrowArrayChildInfoForTest(arr, 2)
+			_, ncS, _, _ := arrowArrayChildInfoForTest(arr, 3)
+			nullI += ncI
+			nullF += ncF
+			nullB += ncB
+			nullS += ncS
+			arrowArrayReleaseForTest(arr)
+			arrowArrayReleaseForTest(arr) // idempotent double release
+			batches++
+		}
+		if gotRows != totalRows {
+			t.Fatalf("total rows = %d, want %d", gotRows, totalRows)
+		}
+		if batches < 2 {
+			t.Fatalf("expected multi-batch (>64K) stream, got %d batch(es)", batches)
+		}
+		if nullI != int64((totalRows-1)/7+1) {
+			t.Fatalf("nullI = %d, want %d", nullI, (totalRows-1)/7+1)
+		}
+		if nullF != int64((totalRows-1)/5+1) {
+			t.Fatalf("nullF = %d, want %d", nullF, (totalRows-1)/5+1)
+		}
+		if nullB != int64(totalRows/3) {
+			t.Fatalf("nullB = %d, want %d", nullB, totalRows/3)
+		}
+		if nullS != int64((totalRows-1)/11+1) {
+			t.Fatalf("nullS=%d, want %d", nullS, (totalRows-1)/11+1)
+		}
+		arrowStreamReleaseForTest(stream)
+		arrowStreamReleaseForTest(stream)
+	}
+
+	// 3b. Empty result set (LIMIT 0 on populated table) returns valid schema and immediate EOF.
+	{
+		stream := newArrowStreamStructForTest()
+		if rc := readArrowStreamTestCall(rawDB, `SELECT i, f, b, s FROM typed_arrow LIMIT 0`, stream); rc != statusOK {
+			t.Fatalf("LIMIT 0 arrow stream: rc=%d, want statusOK", rc)
+		}
+		schema, src := arrowStreamGetSchemaForTest(stream)
+		if src != 0 || int(schema.n_children) != 4 {
+			t.Fatalf("LIMIT 0 get_schema: rc=%d n_children=%d", src, int(schema.n_children))
+		}
+		wantFormats := []string{"l", "g", "b", "u"}
+		for idx, wantFmt := range wantFormats {
+			_, gotFmt := arrowSchemaChildInfoForTest(schema, idx)
+			if gotFmt != wantFmt {
+				t.Fatalf("LIMIT 0 col %d format = %q, want %q", idx, gotFmt, wantFmt)
+			}
+		}
+		arrowSchemaReleaseForTest(schema)
+		arrowSchemaReleaseForTest(schema) // idempotent double release
+
+		arr, nrc, hasData := arrowStreamGetNextForTest(stream)
+		if nrc != 0 || hasData {
+			t.Fatalf("LIMIT 0 get_next: rc=%d hasData=%v", nrc, hasData)
+		}
+		arrowArrayReleaseForTest(arr)
+		arrowStreamReleaseForTest(stream)
+		arrowStreamReleaseForTest(stream) // idempotent double release
+	}
+
+	// 4. Early release cancellation before consuming all batches.
+	{
+		stream := newArrowStreamStructForTest()
+		if rc := readArrowStreamTestCall(rawDB, `SELECT i FROM typed_arrow`, stream); rc != statusOK {
+			t.Fatalf("early-release stream: rc=%d", rc)
+		}
+		arr, nrc, hasData := arrowStreamGetNextForTest(stream)
+		if nrc != 0 || !hasData {
+			t.Fatalf("early-release first batch: rc=%d hasData=%v", nrc, hasData)
+		}
+		arrowArrayReleaseForTest(arr)
+		arrowStreamReleaseForTest(stream)
+	}
+
+	// 5. ErrColumnStreamUnsupported fallback returns statusErrUnsupported with zero emits/leaks.
+	{
+		stream := newArrowStreamStructForTest()
+		if rc := readArrowStreamTestCall(rawDB, `SELECT i FROM typed_arrow WHERE i > 10 ORDER BY i`, stream); rc != statusErrUnsupported {
+			t.Fatalf("unsupported query: rc=%d, want statusErrUnsupported (%d)", rc, statusErrUnsupported)
+		}
+		if stream.release != nil {
+			t.Fatal("expected outStream.release == nil on unsupported fallback")
+		}
+	}
+
+	// 6. uint64 + nullable bytes direct copyColumnBatchToOwned parity check.
+	{
+		high := uint64(math.MaxUint64 - 42)
+		batch := &tdsql.ColumnBatch{
+			Rows: 2,
+			Columns: []tdsql.ColumnVector{
+				{
+					Name:     "u",
+					SQLType:  "BIGINT UNSIGNED",
+					Kind:     tdsql.ColumnBatchUint64,
+					HasNulls: true,
+					Validity: []byte{0b01}, // row 0 valid, row 1 null
+					Uint64s:  []uint64{high, 0},
+				},
+				{
+					Name:     "raw",
+					SQLType:  "BYTEA",
+					Kind:     tdsql.ColumnBatchBytes,
+					HasNulls: true,
+					Validity: []byte{0b10}, // row 0 null, row 1 valid
+					Offsets:  []int32{0, 0, 3},
+					Data:     []byte{0x01, 0x02, 0x03},
+				},
+			},
+		}
+		owned, schemas, err := copyColumnBatchToOwned(batch)
+		if err != nil {
+			t.Fatalf("copyColumnBatchToOwned(uint64+bytes): %v", err)
+		}
+		if len(schemas) != 2 || schemas[0].format != "L" || schemas[1].format != "z" {
+			t.Fatalf("schemas = %+v, want [L, z]", schemas)
+		}
+		if owned.cols[0].nullCount != 1 || owned.cols[1].nullCount != 1 {
+			t.Fatalf("nullCounts = (%d, %d), want (1, 1)", owned.cols[0].nullCount, owned.cols[1].nullCount)
+		}
+		got := *(*uint64)(owned.cols[0].buffers[1])
+		if got != high {
+			t.Fatalf("uint64[0] = %d, want %d", got, high)
+		}
+		owned.freeBuffers()
+	}
+
+	// 6b. Closing the database with an undrained Arrow stream cancels and joins
+	// the live producer cleanly while leaving already-exported Arrow arrays valid
+	// until released by the consumer.
+	{
+		stream := newArrowStreamStructForTest()
+		if rc := readArrowStreamTestCall(rawDB, `SELECT i FROM typed_arrow`, stream); rc != statusOK {
+			t.Fatalf("close-while-open stream: rc=%d", rc)
+		}
+		// Export the first batch before closing the DB; producer remains live for batch 2.
+		arr, nrc, hasData := arrowStreamGetNextForTest(stream)
+		if nrc != 0 || !hasData || arr.length <= 0 {
+			t.Fatalf("close-while-open first batch: rc=%d hasData=%v len=%d", nrc, hasData, arr.length)
+		}
+		// Close DB while stream is still open & undrained.
+		if err := h.close(); err != nil {
+			t.Fatalf("h.close with active Arrow stream: %v", err)
+		}
+		// Already-exported Arrow array remains readable and releasable after DB close.
+		if arr.n_children != 1 || arr.length <= 0 {
+			t.Fatalf("exported array invalid after DB close: len=%d children=%d", arr.length, arr.n_children)
+		}
+		arrowArrayReleaseForTest(arr)
+		// Releasing the stream afterward must be clean and leak-free.
+		arrowStreamReleaseForTest(stream)
+	}
+
+	// 7. Strict leak check: allocations == releases across all 4 categories.
+	stats := getArrowLeakCounters()
+	if stats.streamAllocs == 0 || stats.streamAllocs != stats.streamReleases {
+		t.Fatalf("stream leak: allocs=%d releases=%d", stats.streamAllocs, stats.streamReleases)
+	}
+	if stats.schemaAllocs == 0 || stats.schemaAllocs != stats.schemaReleases {
+		t.Fatalf("schema leak: allocs=%d releases=%d", stats.schemaAllocs, stats.schemaReleases)
+	}
+	if stats.arrayAllocs == 0 || stats.arrayAllocs != stats.arrayReleases {
+		t.Fatalf("array leak: allocs=%d releases=%d", stats.arrayAllocs, stats.arrayReleases)
+	}
+	if stats.bufferAllocs == 0 || stats.bufferAllocs != stats.bufferReleases {
+		t.Fatalf("buffer leak: allocs=%d releases=%d", stats.bufferAllocs, stats.bufferReleases)
+	}
+}
+
+func TestIsReadOnlySQLAndArrowFormatForSQLType(t *testing.T) {
+	readOnlyCases := []string{
+		`SELECT 1`,
+		`(SELECT 1)`,
+		`((SELECT 1))`,
+		`SELECT $$a;b$$`,
+		`SELECT $tag$semi;colon$tag$`,
+		`SHOW server_version`,
+		`SHOW max_memory_bytes`,
+		`SELECT 1; -- trailing line comment`,
+		`SELECT 1; /* trailing block comment */`,
+		`-- leading comment
+SELECT 1;`,
+		`EXPLAIN INSERT INTO t VALUES (1)`,
+		`EXPLAIN (ANALYZE FALSE) DELETE FROM t`,
+		`EXPLAIN ANALYZE SELECT 1`,
+		`EXPLAIN (ANALYZE, BUFFERS) SELECT 1`,
+		`EXPLAIN (ANALYZE TRUE, FORMAT JSON) SELECT 1`,
+	}
+	for _, q := range readOnlyCases {
+		if !isReadOnlySQL(q) {
+			t.Errorf("isReadOnlySQL(%q) = false, want true", q)
+		}
+	}
+
+	writeCases := []string{
+		`INSERT INTO t VALUES (1)`,
+		`EXPLAIN ANALYZE INSERT INTO t VALUES (1)`,
+		`EXPLAIN ANALYSE UPDATE t SET a = 1`,
+		`EXPLAIN (ANALYZE) DELETE FROM t`,
+		`EXPLAIN (ANALYZE TRUE, BUFFERS) INSERT INTO t VALUES (1)`,
+		`EXPLAIN (ANALYZE ON) DELETE FROM t`,
+		`SELECT 1; INSERT INTO t VALUES (1)`,
+		`SELECT 1; @invalid`,
+	}
+	for _, q := range writeCases {
+		if isReadOnlySQL(q) {
+			t.Errorf("isReadOnlySQL(%q) = true, want false", q)
+		}
+	}
+
+	for _, typ := range []string{"UBIGINT", "ubigint", "BIGINT UNSIGNED", "UINT64"} {
+		if got := arrowFormatForSQLType(typ); got != "L" {
+			t.Errorf("arrowFormatForSQLType(%q) = %q, want %q", typ, got, "L")
+		}
+	}
+	if got := arrowFormatForSQLType("BIGINT"); got != "l" {
+		t.Errorf("arrowFormatForSQLType(BIGINT) = %q, want l", got)
+	}
+
+	// Verify colBuilder preserves UBIGINT values > math.MaxInt64 returned as
+	// decimal strings by treedb/sql's database/sql driver alongside int64 values.
+	col := &colBuilder{name: "u", colType: "UBIGINT"}
+	high := uint64(math.MaxInt64) + 43
+	if err := col.appendValue(int64(1), 0); err != nil {
+		t.Fatalf("appendValue(1): %v", err)
+	}
+	if err := col.appendValue(strconv.FormatUint(high, 10), 1); err != nil {
+		t.Fatalf("appendValue(high): %v", err)
+	}
+	if err := col.appendValue(int64(0), 2); err != nil {
+		t.Fatalf("appendValue(0): %v", err)
+	}
+	if col.kind != colKindUint64 || len(col.u64) != 3 || col.u64[0] != 1 || col.u64[1] != high || col.u64[2] != 0 {
+		t.Fatalf("col = kind=%d u64=%v, want kind=%d [1 %d 0]", col.kind, col.u64, colKindUint64, high)
 	}
 }

@@ -143,8 +143,54 @@ type dbHandle struct {
 	backend           *backenddb.DB
 	closeBackend      func() error
 	// Reserved for C3/C4 lazy semantic & SQL ownership.
-	mgr   *collections.CollectionManager
-	sqlDB *stdsql.DB
+	mgr        *collections.CollectionManager
+	sqlDB      *stdsql.DB
+	arrowSQLDB *stdsql.DB
+
+	streamMu       sync.Mutex
+	streamsClosing bool
+	activeStreams  map[*arrowStreamState]struct{}
+}
+
+func (h *dbHandle) registerArrowStream(st *arrowStreamState) bool {
+	if h == nil || st == nil {
+		return false
+	}
+	h.streamMu.Lock()
+	defer h.streamMu.Unlock()
+	if h.streamsClosing {
+		return false
+	}
+	if h.activeStreams == nil {
+		h.activeStreams = make(map[*arrowStreamState]struct{})
+	}
+	h.activeStreams[st] = struct{}{}
+	return true
+}
+
+func (h *dbHandle) unregisterArrowStream(st *arrowStreamState) {
+	if h == nil || st == nil {
+		return
+	}
+	h.streamMu.Lock()
+	delete(h.activeStreams, st)
+	h.streamMu.Unlock()
+}
+
+func (h *dbHandle) closeArrowStreams() {
+	if h == nil {
+		return
+	}
+	h.streamMu.Lock()
+	h.streamsClosing = true
+	streams := make([]*arrowStreamState, 0, len(h.activeStreams))
+	for st := range h.activeStreams {
+		streams = append(streams, st)
+	}
+	h.streamMu.Unlock()
+	for _, st := range streams {
+		st.cancelForDBClose()
+	}
 }
 
 type batchHandle struct {

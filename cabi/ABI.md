@@ -6,7 +6,7 @@ This document is the human-reviewed contract for `github.com/tree-db/treedb-inte
 
 ## 1. Upstream Pin & Package Naming
 
-- **Upstream Go engine module:** `treedb.dev v0.1.24` (note: `geth-ethdb/go.mod` and `postgres-fdw/go.mod` stay on `v0.1.1` outside this graph).
+- **Upstream Go engine module:** `treedb.dev v0.1.25` (note: `geth-ethdb/go.mod` and `postgres-fdw/go.mod` stay on `v0.1.1` outside this graph).
 - **ABI version:** `uint32_t treedb_abi_version(void)` returns `1`.
 - **Rust workspace (`rust/`):**
   - Low-level FFI crate: `treedb-sys` (`rust/treedb-sys/`)
@@ -56,7 +56,9 @@ Every `//export` function returning `int32_t` (`treedb_status_t`) runs under `de
 - **Close order inside `treedb_db_close`:** `sqlDB.Close()` (if initialized) → `mgr.Close()` (if initialized) → `db.Close()`.
 - **Storage layout & lock:** TreeDB stores a **directory** (`index.db`, WAL, value log), not a single file. Opening a second writer on the same directory fails with `TREEDB_ERR_LOCKED`.
 - **Non-fork-safety:** Once the Go runtime initializes inside the host process, `os.fork()` (including Linux Python `multiprocessing` default `fork` start method) is **unsupported**. Python callers must use `multiprocessing.get_context("spawn")`.
-- **`read_only=true`:** Skips `cow_btree` activation (because `treedb.Open` rejects `MemtableMode: "cow_btree"` on read-only handles). In v1, `read_only=true` is **KV-only**; C3/C4 collection and SQL calls return `TREEDB_ERR_UNSUPPORTED` with an explanatory message.
+- **`read_only=true`:**
+  - On `sizing="embedded"` and `sizing="semantic"`, skips `cow_btree` activation (because `treedb.Open` rejects `MemtableMode: "cow_btree"` on read-only handles) and remains **KV-only**; collection and SQL calls return `TREEDB_ERR_UNSUPPORTED`.
+  - On `sizing="columnar"`, opens the backend read-only via `OpenBackendWithCachedLeafLog` with `Options.ReadOnly = true` and permits read-only collection reads (`get`, `list`) and read-only SQL queries (`SELECT`, `WITH`, `EXPLAIN`, `SHOW`, `DESCRIBE`, `DESC`, `VALUES`). All write/DDL/compact/ingest/checkpoint/compact_storage paths (`treedb_db_checkpoint`, `treedb_db_compact_storage`, `treedb_collection_create`, `treedb_collection_drop`, `treedb_collection_insert`, `treedb_collection_delete`, `treedb_collection_ingest_files_json`, `treedb_collection_column_store_compact`, `treedb_sql_exec_json`, and non-read-only statements passed to query functions) return `TREEDB_ERR_UNSUPPORTED`.
 
 ## 5. Exported Symbol Table
 
@@ -65,7 +67,7 @@ Every `//export` function returning `int32_t` (`treedb_status_t`) runs under `de
 | Function | Signature | Notes |
 | --- | --- | --- |
 | `treedb_abi_version` | `uint32_t treedb_abi_version(void)` | Always returns `1` |
-| `treedb_engine_version` | `const char* treedb_engine_version(void)` | Static string (e.g. `"v0.1.24"`); do not free |
+| `treedb_engine_version` | `const char* treedb_engine_version(void)` | Static string (e.g. `"v0.1.25"`); do not free |
 | `treedb_free_bytes` | `void treedb_free_bytes(uint8_t* ptr, size_t len)` | No-op on `NULL` |
 | `treedb_free_string` | `void treedb_free_string(char* s)` | No-op on `NULL` |
 | `treedb_db_open` | `int32_t treedb_db_open(const char* opts_json, uint64_t* out_db, char** out_err)` | Opens directory using Open Options JSON |
@@ -118,6 +120,8 @@ Every `//export` function returning `int32_t` (`treedb_status_t`) runs under `de
 | --- | --- | --- |
 | `treedb_sql_exec_json` | `int32_t treedb_sql_exec_json(uint64_t db, const char* sql, const char* params_json, char** out_json, char** out_err)` | DDL/DML/`COPY FROM`; returns `{"rows_affected": N}` |
 | `treedb_sql_query_json` | `int32_t treedb_sql_query_json(uint64_t db, const char* sql, const char* params_json, char** out_json, char** out_err)` | Returns typed columns & rows envelope |
+| `treedb_sql_query_columns` | `int32_t treedb_sql_query_columns(uint64_t db, const char* sql, const char* params_json, uint8_t** out_buf, size_t* out_len, char** out_err)` | Returns zero-JSON binary columnar (`TDBC` v1) buffer |
+| `treedb_sql_query_arrow_stream` | `int32_t treedb_sql_query_arrow_stream(uint64_t db, const char* sql, const char* params_json, struct ArrowArrayStream* out_stream, char** out_err)` | Exports standard Arrow C Data Interface `ArrowArrayStream` backed by `sql.QueryColumnBatches`. Returns `TREEDB_ERR_UNSUPPORTED` (with zero emits and `out_stream->release == NULL`) when ineligible for direct column batch streaming |
 
 ## 6. JSON Envelope Schemas
 
@@ -137,7 +141,7 @@ Durability `profile` (validated strictly via `treedb.ParsePublicProfile`) is sep
 ```
 
 - `profile`: `"command_wal_durable"` (default), `"command_wal_relaxed"`, or `"no_wal_fast"`. Deprecated (`"durable"`, `"fast"`) and unknown (`"relaxed"`) values fail with `TREEDB_ERR_INVALID_ARG`.
-- `sizing`: `"embedded"` (default — `OptionsForEmbedded` + `MemtableWorkloadSemantic` with bounded embedded COW limits when writable), `"semantic"` (`OptionsForSemantic`), or `"columnar"` (opt-in writable-only mode using `OptionsFor` + `OpenBackendWithCachedLeafLog` → `collections.NewCollectionManager(backend)`, required for `ENGINE = column`, `ColumnStoreCompact(merge_insert_only_parts=true)`, `AdvanceColumnAssetDurableFallback`, and `ColumnAssetGC` on `treedb.dev v0.1.24`). Raw KV operations (`treedb_kv_*`, `treedb_batch_*`, `treedb_iter_*`, `treedb_snapshot_*`) return `TREEDB_ERR_UNSUPPORTED` on `sizing="columnar"`.
+- `sizing`: `"embedded"` (default — `OptionsForEmbedded` + `MemtableWorkloadSemantic` with bounded embedded COW limits when writable), `"semantic"` (`OptionsForSemantic`), or `"columnar"` (opt-in mode using `OptionsFor` + `OpenBackendWithCachedLeafLog` → `collections.NewCollectionManager(backend)`, required for `ENGINE = column`, `ColumnStoreCompact(merge_insert_only_parts=true)`, `AdvanceColumnAssetDurableFallback`, and `ColumnAssetGC`; supports both writable and `read_only=true` opens). Raw KV operations (`treedb_kv_*`, `treedb_batch_*`, `treedb_iter_*`, `treedb_snapshot_*`) return `TREEDB_ERR_UNSUPPORTED` on `sizing="columnar"`.
 - `allow_copy_from_file`: defaults to `false`. Setting `allow_copy_from_file: true` with an empty `copy_from_roots` **must fail closed with `TREEDB_ERR_INVALID_ARG`** (upstream `treedb/sql` permits any readable path when roots are empty).
 
 ### Collection Metadata (`treedb_collection_create`)
@@ -268,3 +272,21 @@ Query (`bytes` cells encoded as `{"t": "bytes", "v": "<base64>"}` to avoid silen
   ]
 }
 ```
+
+### Arrow C Data Interface (`treedb_sql_query_arrow_stream`)
+
+Exports a standard Arrow C Stream Interface (`struct ArrowArrayStream`) with `get_schema`, `get_next`, `get_last_error`, `release`, and `private_data` (backed by `runtime/cgo.Handle`):
+
+- **Top-level schema:** struct (`format = "+s"`), `n_children = <ncols>`, child flags `ARROW_FLAG_NULLABLE`.
+- **Supported column formats:**
+  - `ColumnBatchInt64` → `"l"` (2 buffers: `[validity, int64_data]`)
+  - `ColumnBatchUint64` → `"L"` (2 buffers: `[validity, uint64_data]`)
+  - `ColumnBatchFloat64` → `"g"` (2 buffers: `[validity, float64_data]`)
+  - `ColumnBatchBool` → `"b"` (2 buffers: `[validity, packed_lsb_bits]`)
+  - `ColumnBatchUTF8` → `"u"` (3 buffers: `[validity, int32_offsets, utf8_bytes]`)
+  - `ColumnBatchBytes` → `"z"` (3 buffers: `[validity, int32_offsets, binary_bytes]`)
+- **Nullability:** Arrow polarity (`1 = valid`, `0 = NULL`, LSB-first). When a column has no nulls in a batch, `buffers[0]` is `NULL` and `null_count = 0`.
+- **Ownership & lifetime:** Each emitted `ArrowArray` holds C-allocated (`malloc` + single `memcpy`) buffers copied once from the borrowed `sql.QueryColumnBatches` emit callback. Consumers own each emitted `ArrowSchema`/`ArrowArray` and must call its `release` callback. Calling `release` on a stream, schema, or array is **idempotent**.
+- **Error reporting:** `get_last_error` returns a C-owned borrowed pointer valid until the next stream call or `release()`; freed automatically on the next call and in `release()`.
+- **Fallback:** When `sql.QueryColumnBatches` returns `ErrColumnStreamUnsupported`, `treedb_sql_query_arrow_stream` returns `TREEDB_ERR_UNSUPPORTED` with zero batches emitted and `out_stream->release == NULL`, allowing callers to fall back to `treedb_sql_query_columns` or `treedb_sql_query_json`.
+- **Early cancellation:** Releasing the stream before end-of-stream cancels the producer context, joins the producer goroutine, and frees all buffered batches and C allocations (`allocs == releases`).

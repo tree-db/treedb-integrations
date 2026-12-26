@@ -104,6 +104,9 @@ func treedb_collection_ingest_files_json(rawCol C.uint64_t, optsJSON *C.char, ou
 		if err != nil {
 			return statusErrClosed, err
 		}
+		if ch.parent.isReadOnly() {
+			return statusErrUnsupported, errReadOnly
+		}
 		res, err := col.IngestFiles(context.Background(), req.Patterns, collections.IngestFilesOptions{
 			Format:         format,
 			OnError:        onErr,

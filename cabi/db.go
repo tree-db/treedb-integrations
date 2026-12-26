@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	treedbEngineVersion             = "v0.1.24"
+	treedbEngineVersion             = "v0.1.25"
 	defaultColumnarMaxScanDocs      = int64(1 << 40)
 	defaultColumnarMaxMemoryBytes   = int64(8 << 30)
 )
@@ -40,6 +40,15 @@ type openOptionsJSON struct {
 	CopyFromRoots     []string `json:"copy_from_roots"`
 	MaxScanDocs       int64    `json:"max_scan_docs,omitempty"`
 	MaxMemoryBytes    int64    `json:"max_memory_bytes,omitempty"`
+}
+
+var errReadOnly = errors.New("treedb: database is open read-only")
+
+func (h *dbHandle) isReadOnly() bool {
+	h.mu.RLock()
+	ro := h.readOnly
+	h.mu.RUnlock()
+	return ro
 }
 
 func openDBFromJSON(raw string) (*dbHandle, int32, error) {
@@ -96,16 +105,14 @@ func openDBFromJSON(raw string) (*dbHandle, int32, error) {
 	case "semantic":
 		opts = treedb.OptionsForSemantic(prof, dir)
 	case "columnar":
-		if cfg.ReadOnly {
-			return nil, statusErrUnsupported, errors.New("treedb: sizing=\"columnar\" requires a writable database")
-		}
 		opts = treedb.OptionsFor(prof, dir)
+		opts.ReadOnly = cfg.ReadOnly
 		backend, closeBackend, err := treedb.OpenBackendWithCachedLeafLog(opts)
 		if err != nil {
 			return nil, mapGoErr(err), err
 		}
 		return &dbHandle{
-			readOnly:          false,
+			readOnly:          cfg.ReadOnly,
 			columnar:          true,
 			maxScanDocs:       cfg.MaxScanDocs,
 			maxMemoryBytes:    cfg.MaxMemoryBytes,
@@ -153,7 +160,15 @@ func (h *dbHandle) close() error {
 		return nil
 	}
 	h.closed = true
-	var sqlErr, mgrErr, dbErr error
+	// Cancel and join any live Arrow stream producer goroutines before closing
+	// their underlying SQL/collection/backend dependencies. Already-exported
+	// C Arrow arrays and schemas remain valid until their consumers release them.
+	h.closeArrowStreams()
+	var sqlErr, arrowSQLErr, mgrErr, dbErr error
+	if h.arrowSQLDB != nil {
+		arrowSQLErr = h.arrowSQLDB.Close()
+		h.arrowSQLDB = nil
+	}
 	if h.sqlDB != nil {
 		sqlErr = h.sqlDB.Close()
 		h.sqlDB = nil
@@ -172,7 +187,7 @@ func (h *dbHandle) close() error {
 		dbErr = h.db.Close()
 		h.db = nil
 	}
-	return errors.Join(sqlErr, mgrErr, backendErr, dbErr)
+	return errors.Join(sqlErr, arrowSQLErr, mgrErr, backendErr, dbErr)
 }
 
 var errColumnarKVUnsupported = errors.New("treedb: raw KV operations are unsupported on sizing=\"columnar\" (use collections or SQL)")
@@ -248,6 +263,38 @@ func (h *dbHandle) ensureSQLDB() (*stdsql.DB, int32, error) {
 	return h.sqlDB, statusOK, nil
 }
 
+// ensureArrowSQLDB returns a *sql.DB suitable for tdsql.QueryColumnBatches.
+// When the caller explicitly set max_scan_docs or max_memory_bytes, it reuses
+// h.sqlDB so QueryColumnBatches honors those limits (failing closed with
+// ErrColumnStreamUnsupported). Otherwise it opens a separate handle without the
+// synthetic columnar QueryReady defaults that would disable direct streaming.
+func (h *dbHandle) ensureArrowSQLDB() (*stdsql.DB, int32, error) {
+	h.mu.RLock()
+	hasExplicitLimits := h.maxScanDocs > 0 || h.maxMemoryBytes > 0
+	h.mu.RUnlock()
+	if hasExplicitLimits {
+		return h.ensureSQLDB()
+	}
+	mgr, code, err := h.ensureCollectionManager()
+	if err != nil {
+		return nil, code, err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed || (h.db == nil && h.backend == nil) {
+		return nil, statusErrClosed, treedb.ErrClosed
+	}
+	if h.arrowSQLDB != nil {
+		return h.arrowSQLDB, statusOK, nil
+	}
+	var opts []tdsql.Option
+	if h.allowCopyFromFile {
+		opts = append(opts, tdsql.WithAllowCopyFromFile(true), tdsql.WithCopyFromRoots(h.copyFromRoots))
+	}
+	h.arrowSQLDB = tdsql.OpenDB(mgr, opts...)
+	return h.arrowSQLDB, statusOK, nil
+}
+
 //export treedb_abi_version
 func treedb_abi_version() C.uint32_t {
 	return 1
@@ -313,6 +360,9 @@ func treedb_db_checkpoint(rawDB C.uint64_t, outErr **C.char) C.int32_t {
 		if h.closed {
 			return statusErrClosed, treedb.ErrClosed
 		}
+		if h.readOnly {
+			return statusErrUnsupported, errReadOnly
+		}
 		if h.backend != nil {
 			if err := h.backend.Checkpoint(); err != nil {
 				return mapGoErr(err), err
@@ -347,6 +397,9 @@ func treedb_db_compact_storage(rawDB C.uint64_t, outStatsJSON **C.char, outErr *
 		defer h.mu.RUnlock()
 		if h.closed {
 			return statusErrClosed, treedb.ErrClosed
+		}
+		if h.readOnly {
+			return statusErrUnsupported, errReadOnly
 		}
 		if h.backend != nil {
 			stats, err := h.backend.CompactStorage(context.Background(), backenddb.CompactStorageOptions{

@@ -1,7 +1,99 @@
-//! Raw C ABI declarations for TreeDB (`TDB_CABI_V1`, 44 exported symbols).
+//! Raw C ABI declarations for TreeDB (`TDB_CABI_V1`, 45 exported symbols).
 //! Matches `cabi/ABI.md` and the `cgo`-generated `libtreedb.h`.
 
-use std::os::raw::c_char;
+use std::ffi::c_void;
+use std::os::raw::{c_char, c_int};
+
+/// Arrow C Data Interface schema struct.
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct ArrowSchema {
+    pub format: *const c_char,
+    pub name: *const c_char,
+    pub metadata: *const c_char,
+    pub flags: i64,
+    pub n_children: i64,
+    pub children: *mut *mut ArrowSchema,
+    pub dictionary: *mut ArrowSchema,
+    pub release: Option<unsafe extern "C" fn(schema: *mut ArrowSchema)>,
+    pub private_data: *mut c_void,
+}
+
+impl Default for ArrowSchema {
+    fn default() -> Self {
+        Self {
+            format: std::ptr::null(),
+            name: std::ptr::null(),
+            metadata: std::ptr::null(),
+            flags: 0,
+            n_children: 0,
+            children: std::ptr::null_mut(),
+            dictionary: std::ptr::null_mut(),
+            release: None,
+            private_data: std::ptr::null_mut(),
+        }
+    }
+}
+
+/// Arrow C Data Interface array struct.
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct ArrowArray {
+    pub length: i64,
+    pub null_count: i64,
+    pub offset: i64,
+    pub n_buffers: i64,
+    pub n_children: i64,
+    pub buffers: *mut *const c_void,
+    pub children: *mut *mut ArrowArray,
+    pub dictionary: *mut ArrowArray,
+    pub release: Option<unsafe extern "C" fn(array: *mut ArrowArray)>,
+    pub private_data: *mut c_void,
+}
+
+impl Default for ArrowArray {
+    fn default() -> Self {
+        Self {
+            length: 0,
+            null_count: 0,
+            offset: 0,
+            n_buffers: 0,
+            n_children: 0,
+            buffers: std::ptr::null_mut(),
+            children: std::ptr::null_mut(),
+            dictionary: std::ptr::null_mut(),
+            release: None,
+            private_data: std::ptr::null_mut(),
+        }
+    }
+}
+
+/// Arrow C Stream Interface struct.
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct ArrowArrayStream {
+    pub get_schema: Option<
+        unsafe extern "C" fn(stream: *mut ArrowArrayStream, out: *mut ArrowSchema) -> c_int,
+    >,
+    pub get_next: Option<
+        unsafe extern "C" fn(stream: *mut ArrowArrayStream, out: *mut ArrowArray) -> c_int,
+    >,
+    pub get_last_error: Option<unsafe extern "C" fn(stream: *mut ArrowArrayStream) -> *const c_char>,
+    pub release: Option<unsafe extern "C" fn(stream: *mut ArrowArrayStream)>,
+    pub private_data: *mut c_void,
+}
+
+impl Default for ArrowArrayStream {
+    fn default() -> Self {
+        Self {
+            get_schema: None,
+            get_next: None,
+            get_last_error: None,
+            release: None,
+            private_data: std::ptr::null_mut(),
+        }
+    }
+}
 
 pub const TREEDB_OK: i32 = 0;
 pub const TREEDB_ERR_INVALID_ARG: i32 = 1;
@@ -235,6 +327,13 @@ extern "C" {
         params_json: *const c_char,
         out_buf: *mut *mut u8,
         out_len: *mut usize,
+        out_err: *mut *mut c_char,
+    ) -> i32;
+    pub fn treedb_sql_query_arrow_stream(
+        db: u64,
+        sql: *const c_char,
+        params_json: *const c_char,
+        out_stream: *mut ArrowArrayStream,
         out_err: *mut *mut c_char,
     ) -> i32;
 }

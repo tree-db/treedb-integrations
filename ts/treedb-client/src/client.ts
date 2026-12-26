@@ -1007,7 +1007,9 @@ export class TreeDBClient {
 
 // --- Validation & Encoding Helpers ---
 
-const UINT64_SENTINEL_PREFIX = "__tdb_u64__:";
+const UINT64_SENTINEL_BASE = "__tdb_u64_";
+const UINT64_INT_TAG = `${UINT64_SENTINEL_BASE}int:`;
+const UINT64_STR_TAG = `${UINT64_SENTINEL_BASE}str:`;
 
 const UINT64_IDENTITY_KEYS = new Set<string>([
   "schema_hash",
@@ -1027,6 +1029,11 @@ const UINT64_IDENTITY_KEYS = new Set<string>([
  * Parse a JSON response body while preserving 64-bit unsigned integer identity
  * fields inside `dense_work`, `score_plane`, and `route_identity` as lossless
  * `bigint` values on both Node 20 and Node 22+.
+ *
+ * Uses a bijective token escape (`__tdb_u64_int:` for unquoted JSON integers,
+ * `__tdb_u64_str:` for any user string value starting with `__tdb_u64_`) so
+ * arbitrary user strings — including strings colliding with the sentinel prefix
+ * or using `\u005f` escapes — are preserved 100% verbatim.
  */
 export function parseJsonPreservingUint64(text: string): unknown {
   if (
@@ -1070,15 +1077,45 @@ function quoteUint64IdentityValues(text: string): string {
       i++;
     }
     const strEnd = i;
-    // Skip whitespace to see if this string is an object property key followed by ':'
+    const rawToken = text.slice(strStart, strEnd);
+
+    // Skip whitespace to determine whether this string token is an object key (followed by ':')
+    // or a JSON string value.
     let j = strEnd;
     while (j < len && isJsonWhitespace(text.charCodeAt(j))) {
       j++;
     }
     if (j >= len || text.charCodeAt(j) !== 0x3a) {
+      // JSON string value: escape bijectively if its decoded value starts with UINT64_SENTINEL_BASE.
+      if (rawToken.includes("tdb") || rawToken.includes("\\u") || rawToken.includes("\\U")) {
+        try {
+          const decoded: unknown = JSON.parse(rawToken);
+          if (typeof decoded === "string" && decoded.startsWith(UINT64_SENTINEL_BASE)) {
+            out += text.slice(lastCopy, strStart) + JSON.stringify(UINT64_STR_TAG + decoded);
+            lastCopy = strEnd;
+          }
+        } catch {
+          // Malformed JSON string literal will be reported cleanly by JSON.parse.
+        }
+      }
       continue;
     }
-    const key = text.slice(strStart + 1, strEnd - 1);
+
+    let key: string;
+    if (rawToken.includes("\\")) {
+      try {
+        const parsedKey: unknown = JSON.parse(rawToken);
+        if (typeof parsedKey !== "string") {
+          continue;
+        }
+        key = parsedKey;
+      } catch {
+        continue;
+      }
+    } else {
+      key = text.slice(strStart + 1, strEnd - 1);
+    }
+
     if (!UINT64_IDENTITY_KEYS.has(key)) {
       continue;
     }
@@ -1098,17 +1135,18 @@ function quoteUint64IdentityValues(text: string): string {
       j++;
     }
     const numEnd = j;
-    // Only quote bare unsigned integers (not decimals like 1.5 or exponents like 1e5).
+    // Only quote valid bare unsigned JSON integers (not decimals, exponents, or leading-zero syntax errors).
     if (
-      numEnd < len &&
-      (text.charCodeAt(numEnd) === 0x2e ||
-        text.charCodeAt(numEnd) === 0x65 ||
-        text.charCodeAt(numEnd) === 0x45)
+      (numEnd - numStart > 1 && firstDigit === 0x30) ||
+      (numEnd < len &&
+        (text.charCodeAt(numEnd) === 0x2e ||
+          text.charCodeAt(numEnd) === 0x65 ||
+          text.charCodeAt(numEnd) === 0x45))
     ) {
       continue;
     }
     const digits = text.slice(numStart, numEnd);
-    out += text.slice(lastCopy, numStart) + `"${UINT64_SENTINEL_PREFIX}${digits}"`;
+    out += text.slice(lastCopy, numStart) + JSON.stringify(UINT64_INT_TAG + digits);
     lastCopy = numEnd;
     i = numEnd;
   }
@@ -1124,9 +1162,15 @@ function isJsonWhitespace(code: number): boolean {
 }
 
 function resolveUint64Sentinels(value: unknown, insideProofSubtree: boolean): unknown {
-  if (typeof value === "string" && value.startsWith(UINT64_SENTINEL_PREFIX)) {
-    const digits = value.slice(UINT64_SENTINEL_PREFIX.length);
-    return insideProofSubtree ? BigInt(digits) : Number(digits);
+  if (typeof value === "string") {
+    if (value.startsWith(UINT64_STR_TAG)) {
+      return value.slice(UINT64_STR_TAG.length);
+    }
+    if (value.startsWith(UINT64_INT_TAG)) {
+      const digits = value.slice(UINT64_INT_TAG.length);
+      return insideProofSubtree ? BigInt(digits) : Number(digits);
+    }
+    return value;
   }
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i++) {

@@ -844,4 +844,66 @@ describe("NativeConnection TCP framing, split-packet reassembly, and timeout rec
       await httpMock.close();
     }
   });
+
+  it("preserves user document strings colliding with uint64 sentinels (including \\u005f escapes) verbatim", async () => {
+    const idOddAboveSafe = 9007199254740993n;
+    const idMaxUint64 = 0xffffffffffffffffn;
+    const normalizedIndexInfo = sampleIndexInfo("sentinel_idx", {
+      typed_input: true,
+      vector_representation: "cosine_normalized_f32_v1",
+      vector_ef_search: 16,
+    });
+
+    const httpMock = await startMockHttpServer((req, _body, res) => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.url === "/v1/indexes/sentinel_idx/search/vector") {
+        // Contains raw JSON strings that collide with sentinel prefixes (including \u005f escapes)
+        // in document IDs, content, metadata, and proof string fields alongside >2^53 uint64 numbers.
+        res.end(
+          `{"index":${JSON.stringify(normalizedIndexInfo)},"documents":[` +
+            `{"id":"__tdb_u64__:123","content":"__tdb_u64__:hello","meta":{"raw_int":"__tdb_u64_int:123","escaped":"\\u005f_tdb_u64_int:123","nested_str":"__tdb_u64_str:keep","arr":["__tdb_u64_int:999","\\u005f_tdb_u64_str:raw"]},"score":0.99}` +
+            `],"metric":"cosine","exact":false,"candidates":1,"route":"ann",` +
+            `"dense_work":{"version":1,"completed":true,"graph":{"available":true,"completed":true,"route":"typed_hnsw","base_ann_scored":1,"base_candidates":1,"base_edges":0,"delta_scored":0,"exact_base_scored":0,"base_shadowed":0,"base_result_ids":1,"filter":{"attempted":false,"completed":false,"eligible_rows":0,"source_ids":0,"source_bytes":0,"inspected_entries":0,"mapping_work_charged":0,"retained_bytes":0,"scratch_id_bytes":0,"scratch_rows":0,"ordinal_growth_peak_bytes":0},"snapshot":{"available":true,"schema_hash":9007199254740993,"schema_generation":1,"base_coverage_lsn":9007199254740993,"current_coverage_lsn":18446744073709551615,"base_manifest":{"generation":9007199254740993,"format":"tcs1","version":1,"checksum":18446744073709551615},"current_manifest":{"generation":18446744073709551615,"format":"tcs1","version":1,"checksum":9007199254740993}}},"output":{"attempted":true,"completed":true,"requested":1,"fetched":1,"missing":0,"output_bytes":100,"retained_payload_fetches":0,"json_reconstruction_rows":0,"typed_column_rows":1}},` +
+            `"score_plane":{"version":1,"available":true,"completed":true,"requested_mode":"quantized_rerank","effective_mode":"quantized_rerank","route":"quantized_rerank","reason":"__tdb_u64_int:not_a_number","quantized_index_name":"\\u005f_tdb_u64_:q","quantized_codec":"scalar_u8","quantized_version":1,"quantized_config_hash":18446744073709551615,"requested_top_k":1,"requested_ef_search":16,"requested_rerank_candidates":16,"normalized_candidate_width":16,"raw_candidate_width":16,"rerank_candidate_cap":16,"raw_retained_candidates":1,"live_shortlist_candidates":1,"actual_rerank_candidates":1,"quantized_score_calls":1,"quantized_code_bytes_read":4,"exact_base_rerank_score_calls":1,"exact_suffix_score_calls":0,"exact_small_filter_score_calls":0,"exact_base_vector_bytes_read":16,"exact_suffix_vector_bytes_read":0,"snapshot":{"available":true,"schema_hash":9007199254740993,"schema_generation":1,"base_manifest":{"generation":9007199254740993,"format":"tcs1","version":1,"checksum":18446744073709551615},"current_manifest":{"generation":18446744073709551615,"format":"tcs1","version":1,"checksum":9007199254740993},"base_coverage_lsn":9007199254740993,"current_coverage_lsn":18446744073709551615}},` +
+            `"route_identity":{"version":1,"representation":"cosine_normalized_f32_v1","query_mode":"exact","execution_route":"typed_hnsw","quantized_codec":"","quantized_index_name":"__tdb_u64_int:123","quantized_version":0,"return_embedding":false,"diagnostics":true,"filter":false,"schema_hash":9007199254740993,"schema_generation":1,"base_manifest_generation":9007199254740993,"base_manifest_checksum":18446744073709551615,"current_manifest_generation":18446744073709551615,"current_manifest_checksum":9007199254740993,"current_coverage_lsn":18446744073709551615,"top_k":1,"ef_search":16,"rerank_candidates":0,"result_count":1,"quantized_score_calls":0,"quantized_code_bytes_read":0,"fp32_score_calls":1,"fp32_vector_bytes_read":16,"packed_score_calls":0,"packed_score_candidates":0,"packed_vector_bytes_read":0,"embedding_vector_reads":0,"embedding_vector_bytes":0,"embedding_output_bytes":0}}`,
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: { code: "index_not_found", message: "missing" } }));
+    });
+
+    try {
+      const client = new TreeDBClient({ baseUrl: httpMock.url, timeoutMs: 2000 });
+      const res = await client.queryByEmbedding("sentinel_idx", [1, 0, 0, 0], 1, {
+        indexInfo: normalizedIndexInfo,
+        diagnostics: true,
+      });
+
+      // Every colliding user string (including \u005f escapes) must remain intact verbatim.
+      assert.equal(res.documents[0].id, "__tdb_u64__:123");
+      assert.equal(res.documents[0].content, "__tdb_u64__:hello");
+      assert.equal(res.documents[0].meta?.raw_int, "__tdb_u64_int:123");
+      assert.equal(res.documents[0].meta?.escaped, "__tdb_u64_int:123");
+      assert.equal(res.documents[0].meta?.nested_str, "__tdb_u64_str:keep");
+      assert.deepEqual(res.documents[0].meta?.arr, ["__tdb_u64_int:999", "__tdb_u64_str:raw"]);
+      assert.equal(res.score_plane?.reason, "__tdb_u64_int:not_a_number");
+      assert.equal(res.score_plane?.quantized_index_name, "__tdb_u64_:q");
+      assert.equal(res.route_identity?.quantized_index_name, "__tdb_u64_int:123");
+
+      // Meanwhile, all uint64 identity fields across dense_work, score_plane, and route_identity decode losslessly.
+      assert.equal(res.index.generation, 1);
+      assert.equal(res.dense_work?.graph.snapshot.schema_hash, idOddAboveSafe);
+      assert.equal(res.dense_work?.graph.snapshot.current_coverage_lsn, idMaxUint64);
+      assert.equal(res.dense_work?.graph.snapshot.base_manifest.checksum, idMaxUint64);
+      assert.equal(res.score_plane?.quantized_config_hash, idMaxUint64);
+      assert.equal(res.score_plane?.snapshot.schema_hash, idOddAboveSafe);
+      assert.equal(res.route_identity?.schema_hash, idOddAboveSafe);
+      assert.equal(res.route_identity?.current_manifest_generation, idMaxUint64);
+      assert.equal(res.route_identity?.current_manifest_checksum, idOddAboveSafe);
+      client.close();
+    } finally {
+      await httpMock.close();
+    }
+  });
 });

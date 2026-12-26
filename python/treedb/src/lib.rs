@@ -701,11 +701,18 @@ impl Database {
                 decoded_params.push(py_to_sql_param(&item?)?);
             }
         }
-        let head = strip_leading_sql_comments(&sql).to_ascii_uppercase();
+        let mut trimmed = strip_leading_sql_comments(&sql);
+        while let Some(rest) = trimmed.strip_prefix('(') {
+            trimmed = strip_leading_sql_comments(rest);
+        }
+        let head = trimmed.to_ascii_uppercase();
         let is_query = head.starts_with("SELECT")
             || head.starts_with("WITH")
             || head.starts_with("EXPLAIN")
-            || head.starts_with("SHOW");
+            || head.starts_with("SHOW")
+            || head.starts_with("VALUES")
+            || head.starts_with("DESCRIBE")
+            || head.starts_with("DESC");
         if is_query {
             let qr = with_db(&self.inner, py, move |db| db.query(&sql, &decoded_params))?;
             Ok(QueryResult {

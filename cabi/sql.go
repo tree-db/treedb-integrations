@@ -310,7 +310,7 @@ func splitSQLStatements(s string) []string {
 	start := 0
 	for i := 0; i < len(s); i++ {
 		ch := s[i]
-		if ch == '\'' || ch == '"' {
+		if ch == '\'' || ch == '"' || ch == '`' {
 			quote := ch
 			i++
 			for i < len(s) {
@@ -324,6 +324,22 @@ func splitSQLStatements(s string) []string {
 				i++
 			}
 			continue
+		}
+		if ch == '$' {
+			// PostgreSQL dollar-quoted string literal: $tag$...$tag$
+			j := i + 1
+			for j < len(s) && ((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') || (s[j] >= '0' && s[j] <= '9') || s[j] == '_') {
+				j++
+			}
+			if j < len(s) && s[j] == '$' {
+				delim := s[i : j+1]
+				if end := strings.Index(s[j+1:], delim); end >= 0 {
+					i = j + 1 + end + len(delim) - 1
+					continue
+				}
+				i = len(s)
+				break
+			}
 		}
 		if ch == '-' && i+1 < len(s) && s[i+1] == '-' {
 			i += 2
@@ -451,6 +467,13 @@ func isReadOnlyParsedStmt(stmt tdsql.Stmt) bool {
 }
 
 func isReadOnlySQL(sqlText string) bool {
+	trimmedAll := skipSQLSpaceAndComments(sqlText)
+	if trimmedAll == "" {
+		return true
+	}
+	if parsed, err := tdsql.Parse(trimmedAll); err == nil {
+		return isReadOnlyParsedStmt(parsed)
+	}
 	stmts := splitSQLStatements(sqlText)
 	if len(stmts) == 0 {
 		return true
@@ -1757,18 +1780,26 @@ func treedbArrowStreamRelease(stream *C.struct_ArrowArrayStream) {
 	arrowStreamReleases.Add(1)
 }
 
-func openArrowStream(parent *dbHandle, sqlDB *sql.DB, query string, params []any) (*arrowStreamState, int32, error) {
+type arrowFirstEvent struct {
+	batch   *arrowOwnedBatch
+	schemas []arrowColSchema
+	err     error
+	done    bool
+}
+
+func startArrowStreamProducer(parent *dbHandle, sqlDB *sql.DB, query string, params []any) (*arrowStreamState, <-chan arrowFirstEvent, int32, error) {
+	// QueryColumnBatches only supports unparenthesized SELECT statements.
+	// Driver-handled session queries (e.g., SHOW max_memory_bytes) and other
+	// non-SELECT forms return statusErrUnsupported immediately so callers can
+	// transparently fall back to query_columns.
+	if first, _ := nextSQLKeyword(query); first != "SELECT" {
+		return nil, nil, statusErrUnsupported, tdsql.ErrColumnStreamUnsupported
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	batchCh := make(chan *arrowOwnedBatch, 2)
 	doneCh := make(chan struct{})
-
-	type firstEvent struct {
-		batch   *arrowOwnedBatch
-		schemas []arrowColSchema
-		err     error
-		done    bool
-	}
-	firstCh := make(chan firstEvent, 1)
+	firstCh := make(chan arrowFirstEvent, 1)
 
 	st := &arrowStreamState{
 		parent:  parent,
@@ -1779,7 +1810,7 @@ func openArrowStream(parent *dbHandle, sqlDB *sql.DB, query string, params []any
 	}
 	if parent != nil && !parent.registerArrowStream(st) {
 		cancel()
-		return nil, statusErrClosed, treedb.ErrClosed
+		return nil, nil, statusErrClosed, treedb.ErrClosed
 	}
 
 	go func() {
@@ -1802,7 +1833,7 @@ func openArrowStream(parent *dbHandle, sqlDB *sql.DB, query string, params []any
 			}
 			if !sentFirst {
 				sentFirst = true
-				firstCh <- firstEvent{batch: owned, schemas: schemas}
+				firstCh <- arrowFirstEvent{batch: owned, schemas: schemas}
 				return nil
 			}
 			select {
@@ -1815,7 +1846,31 @@ func openArrowStream(parent *dbHandle, sqlDB *sql.DB, query string, params []any
 		})
 
 		if !sentFirst {
-			firstCh <- firstEvent{err: err, done: true}
+			if err != nil {
+				firstCh <- arrowFirstEvent{err: err, done: true}
+				return
+			}
+			// Empty result set (0 rows, 0 emits): fetch column schema via database/sql
+			// inside the cancellable producer goroutine so DB close can interrupt it.
+			rows, qErr := sqlDB.QueryContext(ctx, query, params...)
+			if qErr != nil {
+				firstCh <- arrowFirstEvent{err: qErr, done: true}
+				return
+			}
+			colTypes, ctErr := rows.ColumnTypes()
+			_ = rows.Close()
+			if ctErr != nil {
+				firstCh <- arrowFirstEvent{err: ctErr, done: true}
+				return
+			}
+			cols := make([]arrowColSchema, len(colTypes))
+			for i, ct := range colTypes {
+				cols[i] = arrowColSchema{
+					name:   ct.Name(),
+					format: arrowFormatForSQLType(ct.DatabaseTypeName()),
+				}
+			}
+			firstCh <- arrowFirstEvent{schemas: cols, done: true}
 			return
 		}
 		if err != nil {
@@ -1831,41 +1886,39 @@ func openArrowStream(parent *dbHandle, sqlDB *sql.DB, query string, params []any
 		}
 	}()
 
+	return st, firstCh, statusOK, nil
+}
+
+func finishOpenArrowStream(st *arrowStreamState, firstCh <-chan arrowFirstEvent) (*arrowStreamState, int32, error) {
 	ev := <-firstCh
 	if ev.done {
-		cancel()
-		<-doneCh
+		st.cancel()
+		<-st.doneCh
 		if ev.err != nil {
 			if errors.Is(ev.err, tdsql.ErrColumnStreamUnsupported) {
 				return nil, statusErrUnsupported, ev.err
 			}
+			if errors.Is(ev.err, context.Canceled) {
+				st.mu.Lock()
+				cerr := st.closedErr
+				st.mu.Unlock()
+				if cerr != nil {
+					return nil, statusErrClosed, cerr
+				}
+			}
 			return nil, statusErrSQL, ev.err
 		}
-		// Empty result set (0 rows, 0 emits): fetch column schema via database/sql.
-		rows, qErr := sqlDB.QueryContext(context.Background(), query, params...)
-		if qErr != nil {
-			return nil, statusErrSQL, qErr
-		}
-		colTypes, ctErr := rows.ColumnTypes()
-		_ = rows.Close()
-		if ctErr != nil {
-			return nil, statusErrSQL, ctErr
-		}
-		cols := make([]arrowColSchema, len(colTypes))
-		for i, ct := range colTypes {
-			cols[i] = arrowColSchema{
-				name:   ct.Name(),
-				format: arrowFormatForSQLType(ct.DatabaseTypeName()),
-			}
-		}
-		st.schemaCols = cols
+		st.mu.Lock()
+		st.schemaCols = ev.schemas
 		st.batchCh = nil
-		st.doneCh = nil
+		st.mu.Unlock()
 		return st, statusOK, nil
 	}
 
+	st.mu.Lock()
 	st.schemaCols = ev.schemas
 	st.firstBatch = ev.batch
+	st.mu.Unlock()
 	return st, statusOK, nil
 }
 
@@ -1897,18 +1950,31 @@ func treedb_sql_query_arrow_stream(rawDB C.uint64_t, sqlText *C.char, paramsJSON
 		if err != nil {
 			return statusErrInvalidArg, err
 		}
-		return h.withArrowSQLDB(func(sqlDB *sql.DB) (int32, error) {
+		var (
+			st      *arrowStreamState
+			firstCh <-chan arrowFirstEvent
+		)
+		code, err := h.withArrowSQLDB(func(sqlDB *sql.DB) (int32, error) {
 			if h.readOnly && !isReadOnlySQL(query) {
 				return statusErrUnsupported, errReadOnly
 			}
-			st, code, err := openArrowStream(h, sqlDB, query, params)
-			if err != nil {
-				return code, err
-			}
-			C.treedb_init_arrow_stream(outStream, C.uintptr_t(cgo.NewHandle(st)))
-			arrowStreamAllocs.Add(1)
-			return statusOK, nil
+			var sErr error
+			var sCode int32
+			st, firstCh, sCode, sErr = startArrowStreamProducer(h, sqlDB, query, params)
+			return sCode, sErr
 		})
+		if err != nil {
+			return code, err
+		}
+		// Wait for the first batch outside h.mu.RLock so dbHandle.close() can
+		// immediately cancel and join the registered producer without blocking.
+		st, code, err = finishOpenArrowStream(st, firstCh)
+		if err != nil {
+			return code, err
+		}
+		C.treedb_init_arrow_stream(outStream, C.uintptr_t(cgo.NewHandle(st)))
+		arrowStreamAllocs.Add(1)
+		return statusOK, nil
 	}))
 }
 

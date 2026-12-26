@@ -679,7 +679,10 @@ func TestIsReadOnlySQLAndArrowFormatForSQLType(t *testing.T) {
 		`SELECT 1`,
 		`(SELECT 1)`,
 		`((SELECT 1))`,
+		`SELECT $$a;b$$`,
+		`SELECT $tag$semi;colon$tag$`,
 		`SHOW server_version`,
+		`SHOW max_memory_bytes`,
 		`SELECT 1; -- trailing line comment`,
 		`SELECT 1; /* trailing block comment */`,
 		`-- leading comment

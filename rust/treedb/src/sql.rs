@@ -829,7 +829,6 @@ struct RustArrowSchemaPrivate {
     _format: CString,
     _name: Option<CString>,
     _children_ptrs: Vec<*mut treedb_sys::ArrowSchema>,
-    _children_boxes: Vec<Box<treedb_sys::ArrowSchema>>,
 }
 
 struct RustArrowArrayPrivate {
@@ -840,7 +839,6 @@ struct RustArrowArrayPrivate {
     _owned_f64: Vec<Vec<f64>>,
     _owned_i32: Vec<Vec<i32>>,
     _children_ptrs: Vec<*mut treedb_sys::ArrowArray>,
-    _children_boxes: Vec<Box<treedb_sys::ArrowArray>>,
 }
 
 unsafe extern "C" fn rust_arrow_schema_release(schema: *mut treedb_sys::ArrowSchema) {
@@ -859,6 +857,7 @@ unsafe extern "C" fn rust_arrow_schema_release(schema: *mut treedb_sys::ArrowSch
                 if let Some(rel) = (*child).release {
                     rel(child);
                 }
+                drop(Box::from_raw(child));
             }
         }
         s.private_data = ptr::null_mut();
@@ -885,6 +884,7 @@ unsafe extern "C" fn rust_arrow_array_release(array: *mut treedb_sys::ArrowArray
                 if let Some(rel) = (*child).release {
                     rel(child);
                 }
+                drop(Box::from_raw(child));
             }
         }
         a.private_data = ptr::null_mut();
@@ -905,7 +905,6 @@ unsafe extern "C" fn rust_batch_stream_get_schema(
     let st = &mut *((*stream).private_data as *mut RustColumnBatchStreamState);
     st.last_error = None;
 
-    let mut children_boxes = Vec::with_capacity(st.schema_cols.len());
     let mut children_ptrs = Vec::with_capacity(st.schema_cols.len());
 
     for (name, fmt) in &st.schema_cols {
@@ -915,7 +914,6 @@ unsafe extern "C" fn rust_batch_stream_get_schema(
             _format: c_fmt,
             _name: Some(c_name),
             _children_ptrs: Vec::new(),
-            _children_boxes: Vec::new(),
         });
         let child = Box::new(treedb_sys::ArrowSchema {
             format: child_priv._format.as_ptr(),
@@ -928,9 +926,7 @@ unsafe extern "C" fn rust_batch_stream_get_schema(
             release: Some(rust_arrow_schema_release),
             private_data: Box::into_raw(child_priv) as *mut c_void,
         });
-        let ptr = Box::into_raw(child);
-        children_ptrs.push(ptr);
-        children_boxes.push(Box::from_raw(ptr));
+        children_ptrs.push(Box::into_raw(child));
     }
 
     let root_fmt = CString::new("+s").unwrap();
@@ -938,7 +934,6 @@ unsafe extern "C" fn rust_batch_stream_get_schema(
         _format: root_fmt,
         _name: None,
         _children_ptrs: children_ptrs,
-        _children_boxes: children_boxes,
     });
     (*out).format = root_priv._format.as_ptr();
     (*out).name = ptr::null();
@@ -978,7 +973,6 @@ unsafe extern "C" fn rust_batch_stream_get_next(
     }
 
     let rows = batch.num_rows;
-    let mut children_boxes = Vec::with_capacity(batch.columns.len());
     let mut children_ptrs = Vec::with_capacity(batch.columns.len());
 
     for col in batch.columns {
@@ -1076,7 +1070,6 @@ unsafe extern "C" fn rust_batch_stream_get_next(
             _owned_f64: owned_f64,
             _owned_i32: owned_i32,
             _children_ptrs: Vec::new(),
-            _children_boxes: Vec::new(),
         });
         let child = Box::new(treedb_sys::ArrowArray {
             length: rows as i64,
@@ -1090,9 +1083,7 @@ unsafe extern "C" fn rust_batch_stream_get_next(
             release: Some(rust_arrow_array_release),
             private_data: Box::into_raw(child_priv) as *mut c_void,
         });
-        let ptr = Box::into_raw(child);
-        children_ptrs.push(ptr);
-        children_boxes.push(Box::from_raw(ptr));
+        children_ptrs.push(Box::into_raw(child));
     }
 
     let mut root_priv = Box::new(RustArrowArrayPrivate {
@@ -1103,7 +1094,6 @@ unsafe extern "C" fn rust_batch_stream_get_next(
         _owned_f64: Vec::new(),
         _owned_i32: Vec::new(),
         _children_ptrs: children_ptrs,
-        _children_boxes: children_boxes,
     });
     (*out).length = rows as i64;
     (*out).null_count = 0;

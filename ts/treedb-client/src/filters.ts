@@ -102,10 +102,10 @@ function normalizeNode(raw: Record<string, unknown>, path: string): NormalizedFi
 
 function normalizeOperator(operator: string): BooleanOperator | LeafOperator {
   const key = operator.trim().toLowerCase().replace(/_/g, " ").replace(/\s+/g, " ");
-  if (key in BOOL_OPERATORS) {
+  if (Object.hasOwn(BOOL_OPERATORS, key)) {
     return BOOL_OPERATORS[key];
   }
-  if (key in LEAF_OPERATORS) {
+  if (Object.hasOwn(LEAF_OPERATORS, key)) {
     return LEAF_OPERATORS[key];
   }
   throw new InvalidFilterError(`unsupported filter operator ${JSON.stringify(operator)}`);
@@ -173,7 +173,16 @@ function normalizeLeaf(
     if (!Array.isArray(value)) {
       throw new InvalidFilterError(`${path}: operator '${operator}' requires an array value`);
     }
+    for (let i = 0; i < value.length; i++) {
+      if (typeof value[i] === "number" && !Number.isFinite(value[i])) {
+        throw new InvalidFilterError(
+          `${path}.value[${i}]: filter operand must be a finite number`,
+        );
+      }
+    }
     value = [...value];
+  } else if (typeof value === "number" && !Number.isFinite(value)) {
+    throw new InvalidFilterError(`${path}.value: filter operand must be a finite number`);
   }
   return { field, operator, value };
 }

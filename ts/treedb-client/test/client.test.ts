@@ -7,6 +7,7 @@ import {
   BINARY_VECTOR_SEARCH_F32LE_CONTENT_TYPE,
   CommitAmbiguousError,
   ConflictError,
+  FRAME_FLAG_COMPRESSED,
   FrameType,
   IndexNotFoundError,
   InvalidFilterError,
@@ -17,6 +18,7 @@ import {
   TreeDBClient,
   TreeDBConfigError,
   TreeDBProtocolError,
+  TreeDBServiceError,
   TreeDBTimeoutError,
   TreeDBTransportError,
   concatBytes,
@@ -26,6 +28,7 @@ import {
   decodeDenseWork,
   decodeHeader,
   decodeSections,
+  decodeStringMap,
   encodeByteVector,
   encodeFrame,
   encodeSection,
@@ -35,6 +38,7 @@ import {
   encodeUvarint,
   normalizeFilter,
   parseNumericAddress,
+  serviceErrorFromCode,
 } from "../src/index.js";
 
 function sampleIndexInfo(name = "idx", extra: Record<string, unknown> = {}) {
@@ -133,6 +137,31 @@ describe("filter normalization", () => {
     );
     assert.throws(
       () => normalizeFilter({ field: "meta.a", operator: "regex", value: ".*" }),
+      InvalidFilterError,
+    );
+    assert.throws(
+      () => normalizeFilter({ field: "meta.a", operator: "constructor", value: "x" }),
+      InvalidFilterError,
+    );
+    assert.throws(
+      () => normalizeFilter({ field: "meta.a", operator: "__proto__", value: "x" }),
+      InvalidFilterError,
+    );
+    assert.throws(
+      () => normalizeFilter({ field: "meta.n", operator: "==", value: Number.NaN }),
+      InvalidFilterError,
+    );
+    assert.throws(
+      () => normalizeFilter({ field: "meta.n", operator: ">", value: Number.POSITIVE_INFINITY }),
+      InvalidFilterError,
+    );
+    assert.throws(
+      () =>
+        normalizeFilter({
+          field: "meta.n",
+          operator: "in",
+          value: [1, Number.NEGATIVE_INFINITY],
+        }),
       InvalidFilterError,
     );
   });
@@ -376,15 +405,15 @@ describe("NativeConnection TCP framing, split-packet reassembly, and timeout rec
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const addr = server.address() as net.AddressInfo;
 
+    const conn = new NativeConnection(`127.0.0.1:${addr.port}`, { timeoutMs: 5000 });
     try {
-      const conn = new NativeConnection(`127.0.0.1:${addr.port}`, { timeoutMs: 5000 });
       const docs = await conn.getMany("docs", ["doc-1", "doc-2"]);
       assert.equal(docs.length, 2);
       assert.equal(docs[0]?.id, "doc-1");
       assert.equal(docs[0]?.content, "fragmented");
       assert.equal(docs[1], null);
-      conn.close();
     } finally {
+      conn.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
@@ -430,15 +459,15 @@ describe("NativeConnection TCP framing, split-packet reassembly, and timeout rec
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const addr = server.address() as net.AddressInfo;
 
+    const conn = new NativeConnection(`127.0.0.1:${addr.port}`, { timeoutMs: 150 });
     try {
-      const conn = new NativeConnection(`127.0.0.1:${addr.port}`, { timeoutMs: 150 });
       await assert.rejects(() => conn.ping(), TreeDBTimeoutError);
 
       // Next request must dial a brand new TCP socket and succeed without partial-frame desync.
       await conn.ping();
       assert.equal(connectionCount, 2);
-      conn.close();
     } finally {
+      conn.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
@@ -547,15 +576,15 @@ describe("NativeConnection TCP framing, split-packet reassembly, and timeout rec
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const addr = server.address() as net.AddressInfo;
 
+    const conn = new NativeConnection(`127.0.0.1:${addr.port}`, { timeoutMs: 2000 });
     try {
-      const conn = new NativeConnection(`127.0.0.1:${addr.port}`, { timeoutMs: 2000 });
       await assert.rejects(() => conn.ping(), TreeDBProtocolError);
       // Next call MUST dial a new socket and send a fresh HELLO before PING.
       await conn.ping();
       assert.equal(connCount, 2);
       assert.equal(helloCount, 2);
-      conn.close();
     } finally {
+      conn.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
@@ -600,13 +629,13 @@ describe("NativeConnection TCP framing, split-packet reassembly, and timeout rec
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const addr = server.address() as net.AddressInfo;
 
+    const conn = new NativeConnection(`127.0.0.1:${addr.port}`, { timeoutMs: 2000 });
     try {
-      const conn = new NativeConnection(`127.0.0.1:${addr.port}`, { timeoutMs: 2000 });
       const docs = await conn.getMany("docs", [bomId]);
       assert.equal(docs.length, 1);
       assert.equal(docs[0]?.id, bomId);
-      conn.close();
     } finally {
+      conn.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
@@ -751,8 +780,8 @@ describe("NativeConnection TCP framing, split-packet reassembly, and timeout rec
       vector_ef_search: 16,
     });
 
+    const conn = new NativeConnection(`127.0.0.1:${tcpAddr.port}`, { timeoutMs: 2000 });
     try {
-      const conn = new NativeConnection(`127.0.0.1:${tcpAddr.port}`, { timeoutMs: 2000 });
       const res = await conn.denseVectorSearch("norm_idx", [1, 0, 0, 0], 1, normalizedIndexInfo, {
         efSearch: 16,
       });
@@ -770,8 +799,19 @@ describe("NativeConnection TCP framing, split-packet reassembly, and timeout rec
           }),
         TreeDBProtocolError,
       );
-      conn.close();
+
+      // Exact mode rejects quantized options up front so request options and receipt stay consistent.
+      await assert.rejects(
+        () =>
+          conn.denseVectorSearch("norm_idx", [1, 0, 0, 0], 1, normalizedIndexInfo, {
+            efSearch: 16,
+            queryMode: "exact",
+            quantizedRerankCandidates: 16,
+          }),
+        TreeDBConfigError,
+      );
     } finally {
+      conn.close();
       await new Promise<void>((resolve) => tcpServer.close(() => resolve()));
     }
 
@@ -873,8 +913,8 @@ describe("NativeConnection TCP framing, split-packet reassembly, and timeout rec
       res.end(JSON.stringify({ error: { code: "index_not_found", message: "missing" } }));
     });
 
+    const client = new TreeDBClient({ baseUrl: httpMock.url, timeoutMs: 2000 });
     try {
-      const client = new TreeDBClient({ baseUrl: httpMock.url, timeoutMs: 2000 });
       const res = await client.queryByEmbedding("sentinel_idx", [1, 0, 0, 0], 1, {
         indexInfo: normalizedIndexInfo,
         diagnostics: true,
@@ -901,9 +941,140 @@ describe("NativeConnection TCP framing, split-packet reassembly, and timeout rec
       assert.equal(res.route_identity?.schema_hash, idOddAboveSafe);
       assert.equal(res.route_identity?.current_manifest_generation, idMaxUint64);
       assert.equal(res.route_identity?.current_manifest_checksum, idOddAboveSafe);
-      client.close();
     } finally {
+      client.close();
       await httpMock.close();
     }
+  });
+
+  it("keeps user document metadata named route_identity/dense_work as JSON-safe numbers", async () => {
+    const normalizedIndexInfo = sampleIndexInfo("meta_idx", {
+      typed_input: true,
+      vector_representation: "cosine_normalized_f32_v1",
+      vector_ef_search: 16,
+    });
+    const httpMock = await startMockHttpServer((req, _body, res) => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.url === "/v1/indexes/meta_idx/search/vector") {
+        res.end(
+          `{"index":${JSON.stringify(normalizedIndexInfo)},"documents":[` +
+            `{"id":"a","content":"user doc","meta":{"route_identity":{"generation":42,"schema_hash":7},"dense_work":{"checksum":9}},"score":0.9}` +
+            `],"metric":"cosine","exact":false,"candidates":1,"route":"ann",` +
+            `"route_identity":{"version":1,"representation":"cosine_normalized_f32_v1","query_mode":"exact","execution_route":"typed_hnsw","quantized_codec":"","quantized_index_name":"","quantized_version":0,"return_embedding":false,"diagnostics":false,"filter":false,"schema_hash":9007199254740993,"schema_generation":1,"base_manifest_generation":1,"base_manifest_checksum":1,"current_manifest_generation":1,"current_manifest_checksum":1,"current_coverage_lsn":1,"top_k":1,"ef_search":16,"rerank_candidates":0,"result_count":1,"quantized_score_calls":0,"quantized_code_bytes_read":0,"fp32_score_calls":1,"fp32_vector_bytes_read":16,"packed_score_calls":0,"packed_score_candidates":0,"packed_vector_bytes_read":0,"embedding_vector_reads":0,"embedding_vector_bytes":0,"embedding_output_bytes":0}}`,
+        );
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ error: { code: "index_not_found", message: "missing" } }));
+    });
+
+    const client = new TreeDBClient({ baseUrl: httpMock.url, timeoutMs: 2000 });
+    try {
+      const res = await client.queryByEmbedding("meta_idx", [1, 0, 0, 0], 1, {
+        indexInfo: normalizedIndexInfo,
+      });
+      const userRouteIdentity = res.documents[0].meta?.route_identity as Record<string, unknown>;
+      const userDenseWork = res.documents[0].meta?.dense_work as Record<string, unknown>;
+      assert.strictEqual(userRouteIdentity.generation, 42);
+      assert.strictEqual(userRouteIdentity.schema_hash, 7);
+      assert.strictEqual(userDenseWork.checksum, 9);
+      assert.doesNotThrow(() => JSON.stringify(res.documents));
+      assert.strictEqual(res.route_identity?.schema_hash, 9007199254740993n);
+    } finally {
+      client.close();
+      await httpMock.close();
+    }
+  });
+
+  it("ignores optional upper-16-bit response frame flags and rejects unnegotiated required flags", async () => {
+    let pingCount = 0;
+    const server = net.createServer((socket) => {
+      let buf = Buffer.alloc(0);
+      socket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.byteLength >= 40) {
+          const hdr = decodeHeader(buf.subarray(0, 40));
+          const frameLen = 40 + Number(hdr.bodyLen);
+          if (buf.byteLength < frameLen) break;
+          buf = buf.subarray(frameLen);
+
+          if (hdr.frameType === FrameType.HELLO) {
+            const caps = encodeStringMap({
+              protocol: "treedb-native-wire",
+              max_frame_size: String(16 * 1024 * 1024),
+            });
+            // Optional upper-16-bit flag (0x00010000) must be accepted.
+            socket.write(
+              encodeFrame(FrameType.HELLO_OK, encodeSection(SectionID.CapabilitySet, caps), {
+                requestId: hdr.requestId,
+                flags: 0x00010000,
+              }),
+            );
+          } else if (hdr.frameType === FrameType.PING) {
+            pingCount += 1;
+            const flags = pingCount === 1 ? 0x00020000 : FRAME_FLAG_COMPRESSED;
+            socket.write(
+              encodeFrame(FrameType.PONG, new Uint8Array(0), {
+                requestId: hdr.requestId,
+                flags,
+              }),
+            );
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address() as net.AddressInfo;
+
+    const conn = new NativeConnection(`127.0.0.1:${addr.port}`, { timeoutMs: 2000 });
+    try {
+      await conn.ping();
+      await assert.rejects(() => conn.ping(), TreeDBProtocolError);
+    } finally {
+      conn.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("handles inherited error codes, UTF-8 byte-sorted string maps, and __proto__ map keys safely", () => {
+    const protoErr = serviceErrorFromCode("__proto__", "bad");
+    const ctorErr = serviceErrorFromCode("constructor", "bad");
+    assert.ok(protoErr instanceof TreeDBServiceError);
+    assert.ok(ctorErr instanceof TreeDBServiceError);
+    assert.equal(protoErr.code, "__proto__");
+    assert.equal(ctorErr.code, "constructor");
+
+    // UTF-8 byte order: U+E000 (ee 80 80) < U+10000 (f0 90 80 80), opposite of UTF-16 code unit order (0xD800 < 0xE000).
+    const encodedMap = encodeStringMap({ "\u{10000}": "high", "\uE000": "bmp" });
+    const expectedMap = concatBytes([
+      encodeUvarint(2),
+      encodeString("\uE000"),
+      encodeString("bmp"),
+      encodeString("\u{10000}"),
+      encodeString("high"),
+    ]);
+    assert.deepEqual(encodedMap, expectedMap);
+    assert.deepEqual(decodeStringMap(encodedMap), { "\uE000": "bmp", "\u{10000}": "high" });
+
+    // __proto__ must be preserved as an own data property and duplicates rejected.
+    const protoMapBytes = concatBytes([
+      encodeUvarint(1),
+      encodeString("__proto__"),
+      encodeString("value"),
+    ]);
+    const decodedProto = decodeStringMap(protoMapBytes);
+    assert.equal(Object.hasOwn(decodedProto, "__proto__"), true);
+    assert.equal(decodedProto["__proto__"], "value");
+    assert.equal(Object.getPrototypeOf(decodedProto), Object.prototype);
+
+    const dupProtoBytes = concatBytes([
+      encodeUvarint(2),
+      encodeString("__proto__"),
+      encodeString("first"),
+      encodeString("__proto__"),
+      encodeString("second"),
+    ]);
+    assert.throws(() => decodeStringMap(dupProtoBytes), TreeDBProtocolError);
   });
 });

@@ -1045,7 +1045,7 @@ export function parseJsonPreservingUint64(text: string): unknown {
   }
   const tagged = quoteUint64IdentityValues(text);
   const parsed: unknown = JSON.parse(tagged);
-  return resolveUint64Sentinels(parsed, false);
+  return resolveUint64SentinelsAtRoot(parsed);
 }
 
 function quoteUint64IdentityValues(text: string): string {
@@ -1161,6 +1161,26 @@ function isJsonWhitespace(code: number): boolean {
   return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d;
 }
 
+function resolveUint64SentinelsAtRoot(root: unknown): unknown {
+  if (!isPlainObject(root)) {
+    return resolveUint64Sentinels(root, false);
+  }
+  for (const key of Object.keys(root)) {
+    if (key === "dense_work" || key === "score_plane" || key === "route_identity") {
+      root[key] = resolveUint64Sentinels(root[key], true);
+    } else if (key === "error" && isPlainObject(root[key])) {
+      const errObj = root[key] as Record<string, unknown>;
+      for (const errKey of Object.keys(errObj)) {
+        const isErrorProof = errKey === "dense_work" || errKey === "score_plane";
+        errObj[errKey] = resolveUint64Sentinels(errObj[errKey], isErrorProof);
+      }
+    } else {
+      root[key] = resolveUint64Sentinels(root[key], false);
+    }
+  }
+  return root;
+}
+
 function resolveUint64Sentinels(value: unknown, insideProofSubtree: boolean): unknown {
   if (typeof value === "string") {
     if (value.startsWith(UINT64_STR_TAG)) {
@@ -1180,12 +1200,7 @@ function resolveUint64Sentinels(value: unknown, insideProofSubtree: boolean): un
   }
   if (isPlainObject(value)) {
     for (const key of Object.keys(value)) {
-      const childInProof =
-        insideProofSubtree ||
-        key === "dense_work" ||
-        key === "score_plane" ||
-        key === "route_identity";
-      value[key] = resolveUint64Sentinels(value[key], childInProof);
+      value[key] = resolveUint64Sentinels(value[key], insideProofSubtree);
     }
     return value;
   }

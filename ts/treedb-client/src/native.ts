@@ -31,6 +31,7 @@ import {
 import {
   CommandID,
   DEFAULT_MAX_FRAME_SIZE,
+  FRAME_REQUIRED_FLAGS_MASK,
   FrameType,
   MAX_DETERMINISTIC_NAME,
   SECTION_FLAG_CRITICAL,
@@ -601,7 +602,11 @@ export class NativeConnection {
 
     const hdrBytes = await this.reader.readExact(TDB1_HEADER_LEN, deadlineMs);
     const hdr = decodeHeader(hdrBytes, { maxFrameSize: this.negotiatedLimit });
-    if (hdr.flags !== 0 || hdr.streamId !== 0n || hdr.requestId !== reqId) {
+    if (
+      (hdr.flags & FRAME_REQUIRED_FLAGS_MASK) !== 0 ||
+      hdr.streamId !== 0n ||
+      hdr.requestId !== reqId
+    ) {
       throw new TreeDBProtocolError(
         `native response header mismatch (got request_id=${hdr.requestId}, want ${reqId})`,
         { nativeErrorCode: WireErrorCode.MalformedFrame },
@@ -1030,6 +1035,13 @@ export class NativeConnection {
     }
 
     const mode = options?.queryMode ?? "exact";
+    if (
+      mode === "exact" &&
+      (options?.quantizedIndexName !== undefined ||
+        options?.quantizedRerankCandidates !== undefined)
+    ) {
+      throw new TreeDBConfigError("exact dense search does not accept quantized options");
+    }
     const canonical = indexInfo.vector_representation === "cosine_normalized_f32_v1";
     const diagnostics = options?.diagnostics ?? false;
     const returnEmbedding = options?.returnEmbedding ?? false;
@@ -1040,7 +1052,9 @@ export class NativeConnection {
           ? (indexInfo.vector_ef_search ?? 0)
           : (options?.efSearch ?? 0);
     const rerankCandidates =
-      options?.quantizedRerankCandidates ?? (canonical && mode === "quantized_rerank" ? efSearch : 0);
+      mode === "exact"
+        ? 0
+        : (options?.quantizedRerankCandidates ?? (canonical ? efSearch : 0));
 
     if ((canonical || mode === "quantized_rerank") && efSearch <= 0) {
       throw new TreeDBConfigError("efSearch must be positive for normalized or quantized native dense search");

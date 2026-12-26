@@ -787,12 +787,27 @@ export function decodeCollectionRef(payload: Uint8Array): DecodedCollectionRef {
   });
 }
 
-/** Encode a deterministic UTF-8 sorted `string_map`. */
+function compareUtf8Bytes(a: Uint8Array, b: Uint8Array): number {
+  const minLen = Math.min(a.byteLength, b.byteLength);
+  for (let i = 0; i < minLen; i++) {
+    const diff = a[i] - b[i];
+    if (diff !== 0) {
+      return diff;
+    }
+  }
+  return a.byteLength - b.byteLength;
+}
+
+/** Encode a deterministic UTF-8 byte-sorted `string_map`. */
 export function encodeStringMap(entries: Readonly<Record<string, string>>): Uint8Array {
-  const keys = Object.keys(entries).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  const parts: Uint8Array[] = [encodeUvarint(keys.length)];
-  for (const key of keys) {
-    parts.push(encodeString(key), encodeString(entries[key]));
+  const encodedEntries = Object.keys(entries).map((key) => ({
+    keyBytes: encodeUtf8(key),
+    value: entries[key],
+  }));
+  encodedEntries.sort((a, b) => compareUtf8Bytes(a.keyBytes, b.keyBytes));
+  const parts: Uint8Array[] = [encodeUvarint(encodedEntries.length)];
+  for (const entry of encodedEntries) {
+    parts.push(encodeBytes(entry.keyBytes), encodeString(entry.value));
   }
   return concatBytes(parts);
 }
@@ -816,12 +831,17 @@ export function decodeStringMap(
     offset = keyDec.offset;
     const valDec = decodeString(buf, offset);
     offset = valDec.offset;
-    if (Object.prototype.hasOwnProperty.call(result, keyDec.value)) {
+    if (Object.hasOwn(result, keyDec.value)) {
       throw new TreeDBProtocolError(`duplicate string_map key ${JSON.stringify(keyDec.value)}`, {
         nativeErrorCode: WireErrorCode.MalformedFrame,
       });
     }
-    result[keyDec.value] = valDec.value;
+    Object.defineProperty(result, keyDec.value, {
+      value: valDec.value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   }
   if (offset !== buf.byteLength) {
     throw new TreeDBProtocolError("trailing bytes in string_map", {

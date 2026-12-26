@@ -141,6 +141,8 @@ export function serviceErrorFromCode(
   message: string,
   options?: ServiceErrorOptions,
 ): TreeDBServiceError {
-  const Ctor = ERROR_CLASS_BY_CODE[code] ?? TreeDBServiceError;
+  const Ctor = Object.hasOwn(ERROR_CLASS_BY_CODE, code)
+    ? ERROR_CLASS_BY_CODE[code]
+    : TreeDBServiceError;
   return new Ctor(code, message, options);
 }

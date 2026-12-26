@@ -76,7 +76,7 @@ def test_execute_arrow_and_columnar_read_only(tmp_path):
         # Standard ENGINE = column table with UBIGINT > i64::MAX for direct + fallback parity.
         db.execute(
             "CREATE TABLE u64_events ("
-            "  i BIGINT PRIMARY KEY, u UBIGINT NOT NULL"
+            "  i BIGINT, u UBIGINT NOT NULL"
             ") ENGINE = column ORDER BY (i)"
         )
         db.execute(

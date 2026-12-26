@@ -16,8 +16,8 @@ pub use error::{Error, Result, StatusCode};
 pub use ffi::engine_version;
 pub use kv::{Batch, Iter, OwnedSnapshot, Snapshot};
 pub use sql::{
-    ArrowArrayStream, ColumnBatch, ColumnBuffer, ColumnData, ExecResult, QueryResult, SqlColumn,
-    SqlParam, SqlValue,
+    ArrowArrayStream, ColumnBatch, ColumnBuffer, ColumnData, ExecResult, OwnedArrowArray,
+    OwnedArrowSchema, QueryResult, SqlColumn, SqlParam, SqlValue,
 };
 pub use treedb_sys::{
     ArrowArray as RawArrowArray, ArrowArrayStream as RawArrowArrayStream,

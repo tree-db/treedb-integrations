@@ -104,6 +104,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
+	treedb "treedb.dev"
 	tdsql "treedb.dev/sql"
 )
 
@@ -1399,6 +1400,7 @@ func treedbArrowArrayRelease(array *C.struct_ArrowArray) {
 type arrowStreamState struct {
 	mu sync.Mutex
 
+	parent *dbHandle
 	ctx    context.Context
 	cancel context.CancelFunc
 
@@ -1408,6 +1410,7 @@ type arrowStreamState struct {
 	schemaCols []arrowColSchema
 	firstBatch *arrowOwnedBatch
 	streamErr  error
+	closedErr  error
 	lastErr    *C.char
 	released   bool
 }
@@ -1426,6 +1429,26 @@ func (s *arrowStreamState) clearLastErrorLocked() {
 	if s.lastErr != nil {
 		arrowFreePtr(unsafe.Pointer(s.lastErr))
 		s.lastErr = nil
+	}
+}
+
+func (s *arrowStreamState) cancelForDBClose() {
+	s.mu.Lock()
+	if s.closedErr == nil {
+		s.closedErr = treedb.ErrClosed
+	}
+	cancel := s.cancel
+	doneCh := s.doneCh
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if doneCh != nil {
+		<-doneCh
+	}
+	if s.parent != nil {
+		s.parent.unregisterArrowStream(s)
 	}
 }
 
@@ -1450,6 +1473,9 @@ func (s *arrowStreamState) release() {
 	}
 	if s.doneCh != nil {
 		<-s.doneCh
+	}
+	if s.parent != nil {
+		s.parent.unregisterArrowStream(s)
 	}
 	if s.batchCh != nil {
 		for {
@@ -1571,7 +1597,7 @@ func treedbArrowStreamRelease(stream *C.struct_ArrowArrayStream) {
 	arrowStreamReleases.Add(1)
 }
 
-func openArrowStream(sqlDB *sql.DB, query string, params []any) (*arrowStreamState, int32, error) {
+func openArrowStream(parent *dbHandle, sqlDB *sql.DB, query string, params []any) (*arrowStreamState, int32, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	batchCh := make(chan *arrowOwnedBatch, 2)
 	doneCh := make(chan struct{})
@@ -1585,14 +1611,24 @@ func openArrowStream(sqlDB *sql.DB, query string, params []any) (*arrowStreamSta
 	firstCh := make(chan firstEvent, 1)
 
 	st := &arrowStreamState{
+		parent:  parent,
 		ctx:     ctx,
 		cancel:  cancel,
 		batchCh: batchCh,
 		doneCh:  doneCh,
 	}
+	if parent != nil && !parent.registerArrowStream(st) {
+		cancel()
+		return nil, statusErrClosed, treedb.ErrClosed
+	}
 
 	go func() {
-		defer close(doneCh)
+		defer func() {
+			close(doneCh)
+			if parent != nil {
+				parent.unregisterArrowStream(st)
+			}
+		}()
 		defer close(batchCh)
 
 		var sentFirst bool
@@ -1622,9 +1658,15 @@ func openArrowStream(sqlDB *sql.DB, query string, params []any) (*arrowStreamSta
 			firstCh <- firstEvent{err: err, done: true}
 			return
 		}
-		if err != nil && !errors.Is(err, context.Canceled) {
+		if err != nil {
 			st.mu.Lock()
-			st.streamErr = err
+			if errors.Is(err, context.Canceled) {
+				if st.closedErr != nil && st.streamErr == nil {
+					st.streamErr = st.closedErr
+				}
+			} else if st.streamErr == nil {
+				st.streamErr = err
+			}
 			st.mu.Unlock()
 		}
 	}()
@@ -1699,7 +1741,7 @@ func treedb_sql_query_arrow_stream(rawDB C.uint64_t, sqlText *C.char, paramsJSON
 			if h.readOnly && !isReadOnlySQL(query) {
 				return statusErrUnsupported, errReadOnly
 			}
-			st, code, err := openArrowStream(sqlDB, query, params)
+			st, code, err := openArrowStream(h, sqlDB, query, params)
 			if err != nil {
 				return code, err
 			}

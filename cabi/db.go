@@ -160,6 +160,10 @@ func (h *dbHandle) close() error {
 		return nil
 	}
 	h.closed = true
+	// Cancel and join any live Arrow stream producer goroutines before closing
+	// their underlying SQL/collection/backend dependencies. Already-exported
+	// C Arrow arrays and schemas remain valid until their consumers release them.
+	h.closeArrowStreams()
 	var sqlErr, arrowSQLErr, mgrErr, dbErr error
 	if h.arrowSQLDB != nil {
 		arrowSQLErr = h.arrowSQLDB.Close()

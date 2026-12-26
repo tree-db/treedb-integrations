@@ -925,7 +925,7 @@ impl Database {
                 Ok(s) => Ok(s),
                 Err(err) if err.code == StatusCode::Unsupported => db
                     .query_columns(&sql, &decoded_params)
-                    .map(ArrowArrayStream::from_column_batch)
+                    .and_then(ArrowArrayStream::from_column_batch)
                     .map_err(map_err),
                 Err(err) => Err(map_err(err)),
             }

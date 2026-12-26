@@ -631,6 +631,32 @@ func TestCABI_SQLQueryArrowStream(t *testing.T) {
 		owned.freeBuffers()
 	}
 
+	// 6b. Closing the database with an undrained Arrow stream cancels and joins
+	// the live producer cleanly while leaving already-exported Arrow arrays valid
+	// until released by the consumer.
+	{
+		stream := newArrowStreamStructForTest()
+		if rc := readArrowStreamTestCall(rawDB, `SELECT i FROM typed_arrow`, stream); rc != statusOK {
+			t.Fatalf("close-while-open stream: rc=%d", rc)
+		}
+		// Export the first batch before closing the DB; producer remains live for batch 2.
+		arr, nrc, hasData := arrowStreamGetNextForTest(stream)
+		if nrc != 0 || !hasData || arr.length <= 0 {
+			t.Fatalf("close-while-open first batch: rc=%d hasData=%v len=%d", nrc, hasData, arr.length)
+		}
+		// Close DB while stream is still open & undrained.
+		if err := h.close(); err != nil {
+			t.Fatalf("h.close with active Arrow stream: %v", err)
+		}
+		// Already-exported Arrow array remains readable and releasable after DB close.
+		if arr.n_children != 1 || arr.length <= 0 {
+			t.Fatalf("exported array invalid after DB close: len=%d children=%d", arr.length, arr.n_children)
+		}
+		arrowArrayReleaseForTest(arr)
+		// Releasing the stream afterward must be clean and leak-free.
+		arrowStreamReleaseForTest(stream)
+	}
+
 	// 7. Strict leak check: allocations == releases across all 4 categories.
 	stats := getArrowLeakCounters()
 	if stats.streamAllocs == 0 || stats.streamAllocs != stats.streamReleases {

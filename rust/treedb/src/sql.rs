@@ -428,6 +428,94 @@ impl Database {
     }
 }
 
+/// Safe RAII wrapper around a C ABI [`treedb_sys::ArrowSchema`].
+///
+/// Dropping this value invokes `schema.release(&mut schema)` idempotently if it
+/// has not already been released or transferred via [`OwnedArrowSchema::into_raw`].
+pub struct OwnedArrowSchema {
+    raw: treedb_sys::ArrowSchema,
+}
+
+// SAFETY: ArrowSchema buffers and private_data are self-contained and freed via
+// the schema's release callback on drop.
+unsafe impl Send for OwnedArrowSchema {}
+
+impl OwnedArrowSchema {
+    /// Returns `true` if the schema has not been released or moved out.
+    pub fn is_valid(&self) -> bool {
+        self.raw.release.is_some()
+    }
+
+    /// Borrows the underlying C ABI [`treedb_sys::ArrowSchema`].
+    pub fn as_raw(&self) -> &treedb_sys::ArrowSchema {
+        &self.raw
+    }
+
+    /// Consumes this wrapper and returns the raw C struct without calling `release`.
+    /// The caller becomes responsible for invoking `raw.release` when done.
+    pub fn into_raw(mut self) -> treedb_sys::ArrowSchema {
+        std::mem::take(&mut self.raw)
+    }
+
+    /// Explicitly releases the underlying schema idempotently.
+    pub fn release(&mut self) {
+        if let Some(rel) = self.raw.release {
+            unsafe { rel(&mut self.raw) };
+        }
+        self.raw = treedb_sys::ArrowSchema::default();
+    }
+}
+
+impl Drop for OwnedArrowSchema {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Safe RAII wrapper around a C ABI [`treedb_sys::ArrowArray`].
+///
+/// Dropping this value invokes `array.release(&mut array)` idempotently if it
+/// has not already been released or transferred via [`OwnedArrowArray::into_raw`].
+pub struct OwnedArrowArray {
+    raw: treedb_sys::ArrowArray,
+}
+
+// SAFETY: ArrowArray buffers and private_data are self-contained and freed via
+// the array's release callback on drop.
+unsafe impl Send for OwnedArrowArray {}
+
+impl OwnedArrowArray {
+    /// Returns `true` if the array has not been released or moved out.
+    pub fn is_valid(&self) -> bool {
+        self.raw.release.is_some()
+    }
+
+    /// Borrows the underlying C ABI [`treedb_sys::ArrowArray`].
+    pub fn as_raw(&self) -> &treedb_sys::ArrowArray {
+        &self.raw
+    }
+
+    /// Consumes this wrapper and returns the raw C struct without calling `release`.
+    /// The caller becomes responsible for invoking `raw.release` when done.
+    pub fn into_raw(mut self) -> treedb_sys::ArrowArray {
+        std::mem::take(&mut self.raw)
+    }
+
+    /// Explicitly releases the underlying array idempotently.
+    pub fn release(&mut self) {
+        if let Some(rel) = self.raw.release {
+            unsafe { rel(&mut self.raw) };
+        }
+        self.raw = treedb_sys::ArrowArray::default();
+    }
+}
+
+impl Drop for OwnedArrowArray {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// Safe RAII wrapper around a C ABI [`treedb_sys::ArrowArrayStream`].
 ///
 /// Dropping this value calls `stream.release(&mut stream)` idempotently if it
@@ -452,8 +540,8 @@ impl ArrowArrayStream {
         std::mem::take(&mut self.raw)
     }
 
-    /// Calls `get_schema` on the underlying stream.
-    pub fn get_schema(&mut self) -> Result<treedb_sys::ArrowSchema> {
+    /// Calls `get_schema` on the underlying stream, returning an RAII-owned schema.
+    pub fn get_schema(&mut self) -> Result<OwnedArrowSchema> {
         let f = self
             .raw
             .get_schema
@@ -467,11 +555,12 @@ impl ArrowArrayStream {
                     .unwrap_or_else(|| format!("arrow stream get_schema failed (errno={rc})")),
             ));
         }
-        Ok(schema)
+        Ok(OwnedArrowSchema { raw: schema })
     }
 
-    /// Calls `get_next` on the underlying stream. Returns `Ok(None)` at end of stream.
-    pub fn get_next(&mut self) -> Result<Option<treedb_sys::ArrowArray>> {
+    /// Calls `get_next` on the underlying stream, returning an RAII-owned array
+    /// batch or `Ok(None)` at end of stream.
+    pub fn get_next(&mut self) -> Result<Option<OwnedArrowArray>> {
         let f = self
             .raw
             .get_next
@@ -488,7 +577,7 @@ impl ArrowArrayStream {
         if array.release.is_none() {
             Ok(None)
         } else {
-            Ok(Some(array))
+            Ok(Some(OwnedArrowArray { raw: array }))
         }
     }
 
@@ -514,18 +603,24 @@ impl ArrowArrayStream {
     /// Wraps a decoded `TDBC` v1 [`ColumnBatch`] as a single-batch
     /// `ArrowArrayStream` (used for seamless fallback when a SQL query is
     /// ineligible for direct columnar streaming).
-    pub fn from_column_batch(batch: ColumnBatch) -> Self {
+    ///
+    /// Validates all buffer lengths, validity bitmap sizes, and string/bytes
+    /// offset bounds before moving `batch` into the stream without cloning its
+    /// payload buffers.
+    pub fn from_column_batch(batch: ColumnBatch) -> Result<Self> {
+        validate_column_batch(&batch)?;
+        let schema_cols = batch
+            .columns
+            .iter()
+            .map(|c| (c.name.clone(), arrow_format_for_column_data(&c.data)))
+            .collect();
         let state = Box::new(RustColumnBatchStreamState {
-            batch: Some(batch.clone()),
-            schema_cols: batch
-                .columns
-                .into_iter()
-                .map(|c| (c.name, arrow_format_for_column_data(&c.data)))
-                .collect(),
+            batch: Some(batch),
+            schema_cols,
             emitted: false,
             last_error: None,
         });
-        Self {
+        Ok(Self {
             raw: treedb_sys::ArrowArrayStream {
                 get_schema: Some(rust_batch_stream_get_schema),
                 get_next: Some(rust_batch_stream_get_next),
@@ -533,8 +628,127 @@ impl ArrowArrayStream {
                 release: Some(rust_batch_stream_release),
                 private_data: Box::into_raw(state) as *mut c_void,
             },
+        })
+    }
+}
+
+fn validate_column_batch(batch: &ColumnBatch) -> Result<()> {
+    let rows = batch.num_rows;
+    if i64::try_from(rows).is_err() {
+        return Err(Error::new(
+            StatusCode::InvalidArg,
+            format!("column batch num_rows {rows} exceeds i64::MAX"),
+        ));
+    }
+    let need_bitmap_bytes = rows.div_ceil(8);
+    for (idx, col) in batch.columns.iter().enumerate() {
+        if let Some(bm) = &col.null_bitmap {
+            if !bm.is_empty() && bm.len() < need_bitmap_bytes {
+                return Err(Error::new(
+                    StatusCode::InvalidArg,
+                    format!(
+                        "column {idx} ({:?}) null_bitmap len {} < required {} for {} rows",
+                        col.name,
+                        bm.len(),
+                        need_bitmap_bytes,
+                        rows
+                    ),
+                ));
+            }
+        }
+        match &col.data {
+            ColumnData::Int64(v) if v.len() != rows => {
+                return Err(Error::new(
+                    StatusCode::InvalidArg,
+                    format!(
+                        "column {idx} ({:?}) Int64 len {} != num_rows {}",
+                        col.name,
+                        v.len(),
+                        rows
+                    ),
+                ));
+            }
+            ColumnData::Float64(v) if v.len() != rows => {
+                return Err(Error::new(
+                    StatusCode::InvalidArg,
+                    format!(
+                        "column {idx} ({:?}) Float64 len {} != num_rows {}",
+                        col.name,
+                        v.len(),
+                        rows
+                    ),
+                ));
+            }
+            ColumnData::Bool(v) if v.len() != rows => {
+                return Err(Error::new(
+                    StatusCode::InvalidArg,
+                    format!(
+                        "column {idx} ({:?}) Bool len {} != num_rows {}",
+                        col.name,
+                        v.len(),
+                        rows
+                    ),
+                ));
+            }
+            ColumnData::Utf8 { offsets, data } | ColumnData::Bytes { offsets, data } => {
+                if rows == 0 {
+                    if !offsets.is_empty() && !(offsets.len() == 1 && offsets[0] == 0) {
+                        return Err(Error::new(
+                            StatusCode::InvalidArg,
+                            format!(
+                                "column {idx} ({:?}) invalid offsets for 0-row batch (len={})",
+                                col.name,
+                                offsets.len()
+                            ),
+                        ));
+                    }
+                    continue;
+                }
+                let expected_offsets = rows.checked_add(1).ok_or_else(|| {
+                    Error::new(
+                        StatusCode::InvalidArg,
+                        format!("column {idx} ({:?}) offset count overflow", col.name),
+                    )
+                })?;
+                if offsets.len() != expected_offsets {
+                    return Err(Error::new(
+                        StatusCode::InvalidArg,
+                        format!(
+                            "column {idx} ({:?}) offsets len {} != num_rows + 1 ({})",
+                            col.name,
+                            offsets.len(),
+                            expected_offsets
+                        ),
+                    ));
+                }
+                let max_data_len = i32::try_from(data.len()).map_err(|_| {
+                    Error::new(
+                        StatusCode::InvalidArg,
+                        format!(
+                            "column {idx} ({:?}) payload len {} exceeds 32-bit Arrow offset limit",
+                            col.name,
+                            data.len()
+                        ),
+                    )
+                })? as u32;
+                let mut prev = 0u32;
+                for (oi, &off) in offsets.iter().enumerate() {
+                    if off > max_data_len || (oi > 0 && off < prev) {
+                        return Err(Error::new(
+                            StatusCode::InvalidArg,
+                            format!(
+                                "column {idx} ({:?}) invalid offset[{oi}]={off} (prev={prev}, data_len={max_data_len})",
+                                col.name
+                            ),
+                        ));
+                    }
+                    prev = off;
+                }
+            }
+            _ => {}
         }
     }
+    Ok(())
 }
 
 impl Drop for ArrowArrayStream {
@@ -982,41 +1196,38 @@ mod tests {
             ],
         };
 
-        let mut stream = ArrowArrayStream::from_column_batch(batch);
+        let mut stream = ArrowArrayStream::from_column_batch(batch).unwrap();
         assert!(stream.is_valid());
 
         let mut schema = stream.get_schema().unwrap();
-        assert_eq!(schema.n_children, 3);
+        assert!(schema.is_valid());
+        assert_eq!(schema.as_raw().n_children, 3);
         unsafe {
-            assert_eq!(CStr::from_ptr(schema.format).to_str().unwrap(), "+s");
-            let c0 = &**schema.children;
+            assert_eq!(CStr::from_ptr(schema.as_raw().format).to_str().unwrap(), "+s");
+            let c0 = &**schema.as_raw().children;
             assert_eq!(CStr::from_ptr(c0.name).to_str().unwrap(), "id");
             assert_eq!(CStr::from_ptr(c0.format).to_str().unwrap(), "l");
-            // Double-release schema idempotency.
-            if let Some(rel) = schema.release {
-                rel(&mut schema);
-            }
-            assert!(schema.release.is_none());
-            if let Some(rel) = schema.release {
-                rel(&mut schema);
-            }
         }
+        // Double-release schema idempotency.
+        schema.release();
+        assert!(!schema.is_valid());
+        schema.release();
+        assert!(!schema.is_valid());
 
-        let mut arr = stream.get_next().unwrap().expect("expected first batch");
-        assert_eq!(arr.length, 3);
-        assert_eq!(arr.n_children, 3);
+        let arr = stream.get_next().unwrap().expect("expected first batch");
+        assert!(arr.is_valid());
+        assert_eq!(arr.as_raw().length, 3);
+        assert_eq!(arr.as_raw().n_children, 3);
         unsafe {
-            let c0 = &**arr.children;
+            let c0 = &**arr.as_raw().children;
             assert_eq!(c0.null_count, 1);
-            let c1 = &**arr.children.add(1);
+            let c1 = &**arr.as_raw().children.add(1);
             assert_eq!(c1.null_count, 0);
-            let c2 = &**arr.children.add(2);
+            let c2 = &**arr.as_raw().children.add(2);
             assert_eq!(c2.null_count, 1);
-            if let Some(rel) = arr.release {
-                rel(&mut arr);
-            }
-            assert!(arr.release.is_none());
         }
+        // Dropping `arr` releases its Arrow buffers automatically via Drop.
+        drop(arr);
 
         // End of stream.
         assert!(stream.get_next().unwrap().is_none());
@@ -1025,6 +1236,94 @@ mod tests {
         assert!(!stream.is_valid());
         stream.release();
         assert!(!stream.is_valid());
+    }
+
+    #[test]
+    fn arrow_stream_from_column_batch_rejects_inconsistent_buffers() {
+        // Short numeric vector
+        let err = ArrowArrayStream::from_column_batch(ColumnBatch {
+            num_rows: 3,
+            columns: vec![ColumnBuffer {
+                name: "x".to_string(),
+                col_type: "BIGINT".to_string(),
+                null_bitmap: None,
+                data: ColumnData::Int64(vec![1, 2]),
+            }],
+        })
+        .err()
+        .expect("expected error for short Int64 buffer");
+        assert_eq!(err.code, StatusCode::InvalidArg);
+
+        // Short validity bitmap
+        let err = ArrowArrayStream::from_column_batch(ColumnBatch {
+            num_rows: 9,
+            columns: vec![ColumnBuffer {
+                name: "x".to_string(),
+                col_type: "BIGINT".to_string(),
+                null_bitmap: Some(vec![0u8; 1]),
+                data: ColumnData::Int64(vec![0; 9]),
+            }],
+        })
+        .err()
+        .expect("expected error for short null bitmap");
+        assert_eq!(err.code, StatusCode::InvalidArg);
+
+        // Out-of-bounds / non-monotonic string offsets
+        let err = ArrowArrayStream::from_column_batch(ColumnBatch {
+            num_rows: 2,
+            columns: vec![ColumnBuffer {
+                name: "s".to_string(),
+                col_type: "TEXT".to_string(),
+                null_bitmap: None,
+                data: ColumnData::Utf8 {
+                    offsets: vec![0, 5, 3],
+                    data: b"abcde".to_vec(),
+                },
+            }],
+        })
+        .err()
+        .expect("expected error for non-monotonic offsets");
+        assert_eq!(err.code, StatusCode::InvalidArg);
+    }
+
+    #[test]
+    fn owned_arrow_schema_and_array_drop_invokes_release() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static SCHEMA_RELEASES: AtomicUsize = AtomicUsize::new(0);
+        static ARRAY_RELEASES: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn schema_rel(s: *mut treedb_sys::ArrowSchema) {
+            if !s.is_null() && (*s).release.is_some() {
+                (*s).release = None;
+                SCHEMA_RELEASES.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        unsafe extern "C" fn array_rel(a: *mut treedb_sys::ArrowArray) {
+            if !a.is_null() && (*a).release.is_some() {
+                (*a).release = None;
+                ARRAY_RELEASES.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        SCHEMA_RELEASES.store(0, Ordering::SeqCst);
+        ARRAY_RELEASES.store(0, Ordering::SeqCst);
+        {
+            let _s = OwnedArrowSchema {
+                raw: treedb_sys::ArrowSchema {
+                    release: Some(schema_rel),
+                    ..Default::default()
+                },
+            };
+            let _a = OwnedArrowArray {
+                raw: treedb_sys::ArrowArray {
+                    release: Some(array_rel),
+                    ..Default::default()
+                },
+            };
+        }
+        assert_eq!(SCHEMA_RELEASES.load(Ordering::SeqCst), 1);
+        assert_eq!(ARRAY_RELEASES.load(Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -58,35 +58,39 @@ def test_sql_param_and_copy_root_denial(tmp_path):
 
 def test_execute_arrow_and_columnar_read_only(tmp_path):
     db_dir = tmp_path / "arrow_col"
+    high_u64 = (1 << 63) + 42
     with treedb.open(str(db_dir), sizing="columnar") as db:
         db.execute(
             "CREATE TABLE events ("
-            "  i BIGINT, f DOUBLE, b BOOLEAN, s TEXT"
+            "  i BIGINT, u UBIGINT, f DOUBLE, b BOOLEAN, s TEXT"
             ") ENGINE = column WITH (omit_primary_key_index = true) ORDER BY (i)"
         )
         db.execute(
-            "INSERT INTO events (i, f, b, s) VALUES "
-            "(1, 1.5, true, 'alpha'), "
-            "(2, NULL, false, 'beta'), "
-            "(3, 3.25, NULL, NULL)"
+            f"INSERT INTO events (i, u, f, b, s) VALUES "
+            f"(1, 1, 1.5, true, 'alpha'), "
+            f"(2, {high_u64}, NULL, false, 'beta'), "
+            f"(3, NULL, 3.25, NULL, NULL)"
         )
         db.checkpoint()
 
-    # Reopen columnar DB read-only: SELECT works, writes raise UnsupportedError.
+    # Reopen columnar DB read-only: SELECT & parenthesized SELECT work, writes raise UnsupportedError.
     with treedb.open(str(db_dir), sizing="columnar", read_only=True) as ro:
         assert ro.execute("SELECT COUNT(*) FROM events").fetchall() == [(3,)]
+        assert ro.execute("(SELECT 1)").fetchall() == [(1,)]
         with pytest.raises(treedb.UnsupportedError):
-            ro.execute("INSERT INTO events (i, f, b, s) VALUES (4, 4.0, true, 'x')")
+            ro.execute("INSERT INTO events (i, u, f, b, s) VALUES (4, 4, 4.0, true, 'x')")
         with pytest.raises(treedb.UnsupportedError):
             ro.checkpoint()
 
-        stream = ro.execute_arrow("SELECT i, f, b, s FROM events")
+        stream = ro.execute_arrow("SELECT i, u, f, b, s FROM events")
         pa = pytest.importorskip("pyarrow")
         tbl = pa.table(stream)
         assert tbl.num_rows == 3
-        assert tbl.column_names == ["i", "f", "b", "s"]
+        assert tbl.column_names == ["i", "u", "f", "b", "s"]
+        assert tbl.schema.field("u").type == pa.uint64()
         assert tbl.to_pydict() == {
             "i": [1, 2, 3],
+            "u": [1, high_u64, None],
             "f": [1.5, None, 3.25],
             "b": [True, False, None],
             "s": ["alpha", "beta", None],
@@ -101,6 +105,8 @@ def test_execute_arrow_and_columnar_read_only(tmp_path):
         s2.release()
         s2.release()
 
-        # Filtered query (ErrColumnStreamUnsupported) falls back transparently.
-        tbl_filtered = pa.table(ro.execute_arrow("SELECT i, s FROM events WHERE i >= 2 ORDER BY i"))
-        assert tbl_filtered.to_pydict() == {"i": [2, 3], "s": ["beta", None]}
+        # Filtered query (ErrColumnStreamUnsupported) falls back transparently and
+        # preserves UBIGINT / uint64 values above i64::MAX.
+        tbl_filtered = pa.table(ro.execute_arrow("SELECT i, u, s FROM events WHERE i >= 2 ORDER BY i"))
+        assert tbl_filtered.schema.field("u").type == pa.uint64()
+        assert tbl_filtered.to_pydict() == {"i": [2, 3], "u": [high_u64, None], "s": ["beta", None]}

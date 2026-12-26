@@ -806,6 +806,17 @@ impl Database {
                             cd.set_item("data", PyBytes::new(py, bytes))?;
                             cd.set_item("offsets", py.None())?;
                         }
+                        ColumnData::Uint64(vals) => {
+                            cd.set_item("kind", "uint64")?;
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(
+                                    vals.as_ptr() as *const u8,
+                                    vals.len() * std::mem::size_of::<u64>(),
+                                )
+                            };
+                            cd.set_item("data", PyBytes::new(py, bytes))?;
+                            cd.set_item("offsets", py.None())?;
+                        }
                         ColumnData::Float64(vals) => {
                             cd.set_item("kind", "float64")?;
                             let bytes = unsafe {

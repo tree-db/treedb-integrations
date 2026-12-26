@@ -86,6 +86,7 @@ pub struct QueryResult {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ColumnData {
     Int64(Vec<i64>),
+    Uint64(Vec<u64>),
     Float64(Vec<f64>),
     Bool(Vec<bool>),
     Utf8 { offsets: Vec<u32>, data: Vec<u8> },
@@ -114,6 +115,7 @@ const COL_KIND_FLOAT64: u8 = 2;
 const COL_KIND_BOOL: u8 = 3;
 const COL_KIND_UTF8: u8 = 4;
 const COL_KIND_BYTES: u8 = 5;
+const COL_KIND_UINT64: u8 = 6;
 
 fn read_u32_le(buf: &[u8], pos: &mut usize) -> Result<u32> {
     let end = pos
@@ -189,6 +191,20 @@ fn decode_column_batch(buf: &[u8]) -> Result<ColumnBatch> {
                     vals.push(i64::from_le_bytes(chunk.try_into().unwrap()));
                 }
                 ColumnData::Int64(vals)
+            }
+            COL_KIND_UINT64 => {
+                let raw = read_bytes(
+                    buf,
+                    &mut pos,
+                    num_rows
+                        .checked_mul(8)
+                        .ok_or_else(|| Error::invalid_arg("TDBC uint64 size overflow"))?,
+                )?;
+                let mut vals = Vec::with_capacity(num_rows);
+                for chunk in raw.chunks_exact(8) {
+                    vals.push(u64::from_le_bytes(chunk.try_into().unwrap()));
+                }
+                ColumnData::Uint64(vals)
             }
             COL_KIND_FLOAT64 => {
                 let raw = read_bytes(
@@ -668,6 +684,17 @@ fn validate_column_batch(batch: &ColumnBatch) -> Result<()> {
                     ),
                 ));
             }
+            ColumnData::Uint64(v) if v.len() != rows => {
+                return Err(Error::new(
+                    StatusCode::InvalidArg,
+                    format!(
+                        "column {idx} ({:?}) Uint64 len {} != num_rows {}",
+                        col.name,
+                        v.len(),
+                        rows
+                    ),
+                ));
+            }
             ColumnData::Float64(v) if v.len() != rows => {
                 return Err(Error::new(
                     StatusCode::InvalidArg,
@@ -783,6 +810,7 @@ impl Drop for ArrowArrayStream {
 fn arrow_format_for_column_data(data: &ColumnData) -> &'static str {
     match data {
         ColumnData::Int64(_) => "l",
+        ColumnData::Uint64(_) => "L",
         ColumnData::Float64(_) => "g",
         ColumnData::Bool(_) => "b",
         ColumnData::Utf8 { .. } => "u",
@@ -808,6 +836,7 @@ struct RustArrowArrayPrivate {
     _buffers: Vec<*const c_void>,
     _owned_u8: Vec<Vec<u8>>,
     _owned_i64: Vec<Vec<i64>>,
+    _owned_u64: Vec<Vec<u64>>,
     _owned_f64: Vec<Vec<f64>>,
     _owned_i32: Vec<Vec<i32>>,
     _children_ptrs: Vec<*mut treedb_sys::ArrowArray>,
@@ -955,6 +984,7 @@ unsafe extern "C" fn rust_batch_stream_get_next(
     for col in batch.columns {
         let mut owned_u8 = Vec::new();
         let mut owned_i64 = Vec::new();
+        let mut owned_u64 = Vec::new();
         let mut owned_f64 = Vec::new();
         let mut owned_i32 = Vec::new();
 
@@ -984,6 +1014,15 @@ unsafe extern "C" fn rust_batch_stream_get_next(
                     v.as_ptr() as *const c_void
                 };
                 owned_i64.push(v);
+                vec![validity_ptr, p]
+            }
+            ColumnData::Uint64(v) => {
+                let p = if v.is_empty() {
+                    ptr::null()
+                } else {
+                    v.as_ptr() as *const c_void
+                };
+                owned_u64.push(v);
                 vec![validity_ptr, p]
             }
             ColumnData::Float64(v) => {
@@ -1033,6 +1072,7 @@ unsafe extern "C" fn rust_batch_stream_get_next(
             _buffers: buffers,
             _owned_u8: owned_u8,
             _owned_i64: owned_i64,
+            _owned_u64: owned_u64,
             _owned_f64: owned_f64,
             _owned_i32: owned_i32,
             _children_ptrs: Vec::new(),
@@ -1059,6 +1099,7 @@ unsafe extern "C" fn rust_batch_stream_get_next(
         _buffers: vec![ptr::null()],
         _owned_u8: Vec::new(),
         _owned_i64: Vec::new(),
+        _owned_u64: Vec::new(),
         _owned_f64: Vec::new(),
         _owned_i32: Vec::new(),
         _children_ptrs: children_ptrs,

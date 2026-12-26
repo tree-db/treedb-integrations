@@ -55,12 +55,18 @@ struct ArrowArrayStream {
 
 #endif // ARROW_C_STREAM_INTERFACE
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 extern int treedbArrowStreamGetSchema(struct ArrowArrayStream* stream, struct ArrowSchema* out);
 extern int treedbArrowStreamGetNext(struct ArrowArrayStream* stream, struct ArrowArray* out);
 extern char* treedbArrowStreamGetLastError(struct ArrowArrayStream* stream);
 extern void treedbArrowStreamRelease(struct ArrowArrayStream* stream);
 extern void treedbArrowSchemaRelease(struct ArrowSchema* schema);
 extern void treedbArrowArrayRelease(struct ArrowArray* array);
+#ifdef __cplusplus
+}
+#endif
 
 static inline const char* treedb_arrow_stream_get_last_error_cb(struct ArrowArrayStream* stream) {
   return treedbArrowStreamGetLastError(stream);
@@ -424,6 +430,26 @@ func isReadOnlyExplain(rest string) bool {
 	}
 }
 
+func isReadOnlyParsedStmt(stmt tdsql.Stmt) bool {
+	switch s := stmt.(type) {
+	case *tdsql.SelectStmt:
+		return true
+	case *tdsql.ExplainDMLStmt:
+		return s.Options == nil || !s.Options.Analyze
+	case *tdsql.ShowTablesStmt, *tdsql.ShowCreateTableStmt, *tdsql.ShowSearchPathStmt:
+		return true
+	case *tdsql.MultiStmt:
+		for _, raw := range s.RawStmts {
+			if !isReadOnlySQL(raw) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 func isReadOnlySQL(sqlText string) bool {
 	stmts := splitSQLStatements(sqlText)
 	if len(stmts) == 0 {
@@ -434,9 +460,17 @@ func isReadOnlySQL(sqlText string) bool {
 		if trimmed == "" {
 			continue
 		}
+		if parsed, err := tdsql.Parse(trimmed); err == nil {
+			if !isReadOnlyParsedStmt(parsed) {
+				return false
+			}
+			continue
+		}
+		// Fallback for session-level read queries intercepted before tdsql.Parse
+		// (e.g., SHOW <setting>, DESCRIBE/DESC) or malformed EXPLAIN forms.
 		first, rest := nextSQLKeyword(trimmed)
 		switch first {
-		case "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "VALUES":
+		case "SHOW", "DESCRIBE", "DESC":
 		case "EXPLAIN":
 			if !isReadOnlyExplain(rest) {
 				return false
@@ -647,6 +681,7 @@ const (
 	colKindBool      byte = 3
 	colKindUTF8      byte = 4
 	colKindBytes     byte = 5
+	colKindUint64    byte = 6
 )
 
 type colBuilder struct {
@@ -656,15 +691,25 @@ type colBuilder struct {
 	hasNulls   bool
 	nullBitmap []byte
 	i64        []int64
+	u64        []uint64
 	f64        []float64
 	b          []byte
 	offsets    []uint32
 	data       []byte
 }
 
+func isUnsignedSQLType(colType string) bool {
+	t := strings.ToUpper(strings.TrimSpace(colType))
+	return strings.Contains(t, "UINT") || strings.Contains(t, "UBIGINT") ||
+		strings.Contains(t, "USMALLINT") || strings.Contains(t, "UTINYINT") ||
+		strings.Contains(t, "UNSIGNED")
+}
+
 func defaultColKind(colType string) byte {
 	t := strings.ToUpper(colType)
 	switch {
+	case isUnsignedSQLType(t):
+		return colKindUint64
 	case strings.Contains(t, "INT"):
 		return colKindInt64
 	case strings.Contains(t, "DOUBLE"), strings.Contains(t, "FLOAT"), strings.Contains(t, "REAL"),
@@ -702,6 +747,8 @@ func (c *colBuilder) markNull(rowIdx int) {
 	switch c.kind {
 	case colKindInt64:
 		c.i64 = append(c.i64, 0)
+	case colKindUint64:
+		c.u64 = append(c.u64, 0)
 	case colKindFloat64:
 		c.f64 = append(c.f64, 0)
 	case colKindBool:
@@ -717,6 +764,8 @@ func (c *colBuilder) ensureKind(want byte, rowIdx int) error {
 		switch want {
 		case colKindInt64:
 			c.i64 = make([]int64, rowIdx)
+		case colKindUint64:
+			c.u64 = make([]uint64, rowIdx)
 		case colKindFloat64:
 			c.f64 = make([]float64, rowIdx)
 		case colKindBool:
@@ -732,6 +781,21 @@ func (c *colBuilder) ensureKind(want byte, rowIdx int) error {
 	return nil
 }
 
+func (c *colBuilder) appendSignedOrUnsigned(x int64, rowIdx int) error {
+	if (c.kind == colKindUint64 || (c.kind == colKindMixed && isUnsignedSQLType(c.colType))) && x >= 0 {
+		if err := c.ensureKind(colKindUint64, rowIdx); err != nil {
+			return err
+		}
+		c.u64 = append(c.u64, uint64(x))
+		return nil
+	}
+	if err := c.ensureKind(colKindInt64, rowIdx); err != nil {
+		return err
+	}
+	c.i64 = append(c.i64, x)
+	return nil
+}
+
 func (c *colBuilder) appendValue(v any, rowIdx int) error {
 	if v == nil {
 		c.markNull(rowIdx)
@@ -739,53 +803,63 @@ func (c *colBuilder) appendValue(v any, rowIdx int) error {
 	}
 	switch x := v.(type) {
 	case int64:
-		if err := c.ensureKind(colKindInt64, rowIdx); err != nil {
-			return err
-		}
-		c.i64 = append(c.i64, x)
+		return c.appendSignedOrUnsigned(x, rowIdx)
 	case int:
-		if err := c.ensureKind(colKindInt64, rowIdx); err != nil {
-			return err
-		}
-		c.i64 = append(c.i64, int64(x))
+		return c.appendSignedOrUnsigned(int64(x), rowIdx)
 	case int32:
-		if err := c.ensureKind(colKindInt64, rowIdx); err != nil {
-			return err
-		}
-		c.i64 = append(c.i64, int64(x))
+		return c.appendSignedOrUnsigned(int64(x), rowIdx)
 	case int16:
-		if err := c.ensureKind(colKindInt64, rowIdx); err != nil {
-			return err
-		}
-		c.i64 = append(c.i64, int64(x))
+		return c.appendSignedOrUnsigned(int64(x), rowIdx)
 	case int8:
-		if err := c.ensureKind(colKindInt64, rowIdx); err != nil {
-			return err
-		}
-		c.i64 = append(c.i64, int64(x))
+		return c.appendSignedOrUnsigned(int64(x), rowIdx)
 	case uint32:
+		if c.kind == colKindUint64 || (c.kind == colKindMixed && isUnsignedSQLType(c.colType)) {
+			if err := c.ensureKind(colKindUint64, rowIdx); err != nil {
+				return err
+			}
+			c.u64 = append(c.u64, uint64(x))
+			return nil
+		}
 		if err := c.ensureKind(colKindInt64, rowIdx); err != nil {
 			return err
 		}
 		c.i64 = append(c.i64, int64(x))
 	case uint16:
+		if c.kind == colKindUint64 || (c.kind == colKindMixed && isUnsignedSQLType(c.colType)) {
+			if err := c.ensureKind(colKindUint64, rowIdx); err != nil {
+				return err
+			}
+			c.u64 = append(c.u64, uint64(x))
+			return nil
+		}
 		if err := c.ensureKind(colKindInt64, rowIdx); err != nil {
 			return err
 		}
 		c.i64 = append(c.i64, int64(x))
 	case uint8:
+		if c.kind == colKindUint64 || (c.kind == colKindMixed && isUnsignedSQLType(c.colType)) {
+			if err := c.ensureKind(colKindUint64, rowIdx); err != nil {
+				return err
+			}
+			c.u64 = append(c.u64, uint64(x))
+			return nil
+		}
 		if err := c.ensureKind(colKindInt64, rowIdx); err != nil {
 			return err
 		}
 		c.i64 = append(c.i64, int64(x))
 	case uint64:
-		if x > math.MaxInt64 {
-			return fmt.Errorf("treedb: uint64 overflow in column %q", c.name)
+		if c.kind == colKindInt64 {
+			if x > math.MaxInt64 {
+				return fmt.Errorf("treedb: uint64 overflow in column %q", c.name)
+			}
+			c.i64 = append(c.i64, int64(x))
+			return nil
 		}
-		if err := c.ensureKind(colKindInt64, rowIdx); err != nil {
+		if err := c.ensureKind(colKindUint64, rowIdx); err != nil {
 			return err
 		}
-		c.i64 = append(c.i64, int64(x))
+		c.u64 = append(c.u64, x)
 	case float64:
 		if err := c.ensureKind(colKindFloat64, rowIdx); err != nil {
 			return err
@@ -844,7 +918,7 @@ func encodeColumnBatch(cols []*colBuilder, numRows int) ([]byte, error) {
 			totalSize += bitmapLen
 		}
 		switch c.kind {
-		case colKindInt64, colKindFloat64:
+		case colKindInt64, colKindUint64, colKindFloat64:
 			totalSize += numRows * 8
 		case colKindBool:
 			totalSize += numRows
@@ -899,6 +973,14 @@ func encodeColumnBatch(cols []*colBuilder, numRows int) ([]byte, error) {
 			// Handle all-NULL / empty-slice case where c.i64 wasn't grown.
 			if len(c.i64) < numRows {
 				pos += (numRows - len(c.i64)) * 8
+			}
+		case colKindUint64:
+			for _, v := range c.u64 {
+				binary.LittleEndian.PutUint64(out[pos:pos+8], v)
+				pos += 8
+			}
+			if len(c.u64) < numRows {
+				pos += (numRows - len(c.u64)) * 8
 			}
 		case colKindFloat64:
 			for _, v := range c.f64 {
@@ -1127,9 +1209,7 @@ func arrowFormatForKind(kind tdsql.ColumnBatchKind) (string, error) {
 func arrowFormatForSQLType(sqlType string) string {
 	t := strings.ToUpper(strings.TrimSpace(sqlType))
 	switch {
-	case strings.Contains(t, "UINT") || strings.Contains(t, "UBIGINT") ||
-		strings.Contains(t, "USMALLINT") || strings.Contains(t, "UTINYINT") ||
-		strings.Contains(t, "UNSIGNED"):
+	case isUnsignedSQLType(t):
 		return "L"
 	case strings.Contains(t, "INT"):
 		return "l"

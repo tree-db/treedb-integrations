@@ -676,6 +676,9 @@ func TestCABI_SQLQueryArrowStream(t *testing.T) {
 func TestIsReadOnlySQLAndArrowFormatForSQLType(t *testing.T) {
 	readOnlyCases := []string{
 		`SELECT 1`,
+		`(SELECT 1)`,
+		`((SELECT 1))`,
+		`SHOW server_version`,
 		`SELECT 1; -- trailing line comment`,
 		`SELECT 1; /* trailing block comment */`,
 		`-- leading comment

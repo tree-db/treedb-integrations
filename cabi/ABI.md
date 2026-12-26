@@ -6,7 +6,7 @@ This document is the human-reviewed contract for `github.com/tree-db/treedb-inte
 
 ## 1. Upstream Pin & Package Naming
 
-- **Upstream Go engine module:** `treedb.dev v0.1.24` (note: `geth-ethdb/go.mod` and `postgres-fdw/go.mod` stay on `v0.1.1` outside this graph).
+- **Upstream Go engine module:** `treedb.dev v0.1.25` (note: `geth-ethdb/go.mod` and `postgres-fdw/go.mod` stay on `v0.1.1` outside this graph).
 - **ABI version:** `uint32_t treedb_abi_version(void)` returns `1`.
 - **Rust workspace (`rust/`):**
   - Low-level FFI crate: `treedb-sys` (`rust/treedb-sys/`)
@@ -67,7 +67,7 @@ Every `//export` function returning `int32_t` (`treedb_status_t`) runs under `de
 | Function | Signature | Notes |
 | --- | --- | --- |
 | `treedb_abi_version` | `uint32_t treedb_abi_version(void)` | Always returns `1` |
-| `treedb_engine_version` | `const char* treedb_engine_version(void)` | Static string (e.g. `"v0.1.24"`); do not free |
+| `treedb_engine_version` | `const char* treedb_engine_version(void)` | Static string (e.g. `"v0.1.25"`); do not free |
 | `treedb_free_bytes` | `void treedb_free_bytes(uint8_t* ptr, size_t len)` | No-op on `NULL` |
 | `treedb_free_string` | `void treedb_free_string(char* s)` | No-op on `NULL` |
 | `treedb_db_open` | `int32_t treedb_db_open(const char* opts_json, uint64_t* out_db, char** out_err)` | Opens directory using Open Options JSON |

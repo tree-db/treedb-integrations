@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	treedbEngineVersion             = "v0.1.24"
+	treedbEngineVersion             = "v0.1.25"
 	defaultColumnarMaxScanDocs      = int64(1 << 40)
 	defaultColumnarMaxMemoryBytes   = int64(8 << 30)
 )

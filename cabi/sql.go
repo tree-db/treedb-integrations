@@ -66,19 +66,21 @@ static inline const char* treedb_arrow_stream_get_last_error_cb(struct ArrowArra
   return treedbArrowStreamGetLastError(stream);
 }
 
-static inline void treedb_init_arrow_stream(struct ArrowArrayStream* stream, void* private_data) {
+static inline void treedb_init_arrow_stream(struct ArrowArrayStream* stream, uintptr_t handle) {
   stream->get_schema = treedbArrowStreamGetSchema;
   stream->get_next = treedbArrowStreamGetNext;
   stream->get_last_error = treedb_arrow_stream_get_last_error_cb;
   stream->release = treedbArrowStreamRelease;
-  stream->private_data = private_data;
+  stream->private_data = (void*)handle;
 }
 
-static inline void treedb_set_arrow_schema_release(struct ArrowSchema* schema) {
+static inline void treedb_set_arrow_schema_release(struct ArrowSchema* schema, uintptr_t handle) {
+  schema->private_data = (void*)handle;
   schema->release = treedbArrowSchemaRelease;
 }
 
-static inline void treedb_set_arrow_array_release(struct ArrowArray* array) {
+static inline void treedb_set_arrow_array_release(struct ArrowArray* array, uintptr_t handle) {
+  array->private_data = (void*)handle;
   array->release = treedbArrowArrayRelease;
 }
 */
@@ -1251,8 +1253,7 @@ func fillArrowSchema(out *C.struct_ArrowSchema, cols []arrowColSchema) {
 			cs.n_children = 0
 			cs.children = nil
 			cs.dictionary = nil
-			cs.private_data = unsafe.Pointer(cgo.NewHandle(cPriv))
-			C.treedb_set_arrow_schema_release(cs)
+			C.treedb_set_arrow_schema_release(cs, C.uintptr_t(cgo.NewHandle(cPriv)))
 			arrowSchemaAllocs.Add(1)
 			ptrs[i] = cs
 		}
@@ -1261,8 +1262,7 @@ func fillArrowSchema(out *C.struct_ArrowSchema, cols []arrowColSchema) {
 		out.children = nil
 	}
 
-	out.private_data = unsafe.Pointer(cgo.NewHandle(rootPriv))
-	C.treedb_set_arrow_schema_release(out)
+	C.treedb_set_arrow_schema_release(out, C.uintptr_t(cgo.NewHandle(rootPriv)))
 	arrowSchemaAllocs.Add(1)
 }
 
@@ -1316,8 +1316,7 @@ func fillArrowArray(out *C.struct_ArrowArray, batch *arrowOwnedBatch) {
 			ca.buffers = (*unsafe.Pointer)(bufsPtr)
 			ca.children = nil
 			ca.dictionary = nil
-			ca.private_data = unsafe.Pointer(cgo.NewHandle(cPriv))
-			C.treedb_set_arrow_array_release(ca)
+			C.treedb_set_arrow_array_release(ca, C.uintptr_t(cgo.NewHandle(cPriv)))
 			arrowArrayAllocs.Add(1)
 			ptrs[i] = ca
 		}
@@ -1327,8 +1326,7 @@ func fillArrowArray(out *C.struct_ArrowArray, batch *arrowOwnedBatch) {
 	}
 
 	batch.cols = nil
-	out.private_data = unsafe.Pointer(cgo.NewHandle(rootPriv))
-	C.treedb_set_arrow_array_release(out)
+	C.treedb_set_arrow_array_release(out, C.uintptr_t(cgo.NewHandle(rootPriv)))
 	arrowArrayAllocs.Add(1)
 }
 
@@ -1705,7 +1703,7 @@ func treedb_sql_query_arrow_stream(rawDB C.uint64_t, sqlText *C.char, paramsJSON
 			if err != nil {
 				return code, err
 			}
-			C.treedb_init_arrow_stream(outStream, unsafe.Pointer(cgo.NewHandle(st)))
+			C.treedb_init_arrow_stream(outStream, C.uintptr_t(cgo.NewHandle(st)))
 			arrowStreamAllocs.Add(1)
 			return statusOK, nil
 		})
